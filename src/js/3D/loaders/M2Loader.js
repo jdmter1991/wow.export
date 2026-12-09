@@ -13,12 +13,16 @@ const core = require('../../core');
 const BufferWrapper = require('../../buffer');
 const AnimMapper = require('../AnimMapper');
 const log = require('../../log');
+const M2EffectsLoader = require('./M2EffectsLoader');
 
 const CHUNK_SFID = 0x44494653;
 const CHUNK_TXID = 0x44495854;
 const CHUNK_SKID = 0x44494B53;
 const CHUNK_BFID = 0x44494642;
 const CHUNK_AFID = 0x44494641;
+const CHUNK_EXPT = 0x54505845;
+const CHUNK_EXP2 = 0x32505845;
+const CHUNK_PGD1 = 0x31444750;
 
 class M2Loader {
 	/**
@@ -45,12 +49,15 @@ class M2Loader {
 			const nextChunkPos = this.data.offset + chunkSize;
 	
 			switch (chunkID) {
-				case constants.MAGIC.MD21: await this.parseChunk_MD21(); break;
+				case constants.MAGIC.MD21: await this.parseChunk_MD21(chunkSize); break;
 				case CHUNK_SFID: this.parseChunk_SFID(chunkSize); break;
 				case CHUNK_TXID: this.parseChunk_TXID(); break;
 				case CHUNK_SKID: this.parseChunk_SKID(); break;
 				case CHUNK_BFID: this.parseChunk_BFID(chunkSize); break;
 				case CHUNK_AFID: this.parseChunk_AFID(chunkSize); break;
+				case CHUNK_EXPT: if (this.effects) M2EffectsLoader.parse_chunk_expt(this.effects, this.data, chunkSize); break;
+				case CHUNK_EXP2: if (this.effects) M2EffectsLoader.parse_chunk_exp2(this.effects, this.data, chunkSize); break;
+				case CHUNK_PGD1: if (this.effects) M2EffectsLoader.parse_chunk_pgd1(this.effects, this.data, chunkSize); break;
 			}
 	
 			// Ensure that we start at the next chunk exactly.
@@ -215,6 +222,8 @@ class M2Loader {
 		if (!animBuffer || !this.bones)
 			return;
 
+		M2EffectsLoader.patch_effects_animation(this.effects, animIndex, animBuffer);
+
 		for (const bone of this.bones) {
 			M2Generics.patch_track_animation(bone.translation, animIndex, animBuffer, 'float3');
 			M2Generics.patch_track_animation(bone.rotation, animIndex, animBuffer, 'compquat');
@@ -329,8 +338,9 @@ class M2Loader {
 	/**
 	 * Parse MD21 chunk.
 	 */
-	async parseChunk_MD21() {
+	async parseChunk_MD21(chunkSize) {
 		const ofs = this.data.offset;
+		const md21End = chunkSize !== undefined ? ofs + chunkSize : this.data.byteLength;
 
 		const magic = this.data.readUInt32LE();
 		if (magic !== constants.MAGIC.MD20)
@@ -360,17 +370,11 @@ class M2Loader {
 		this.parseChunk_MD21_collision(ofs);
 		this.parseChunk_MD21_attachments(ofs);
 		this.parseChunk_MD21_attachmentLookup(ofs);
-		// this.data.move(8); // events
-		// this.data.move(8); // lights
-		// this.data.move(8); // cameras
-		// this.data.move(8); // camera_lookup_table
-		// this.data.move(8); // ribbon_emitters
-		// this.data.move(8); // particle_emitters
-		
-		// // if 0x8 is set, textureCombinerCombos
-		// if (this.flags & 0x8)
-		// 	this.data.move(8);
-
+		// events, lights, cameras and the camera lookup are skipped inside;
+		// ribbon and particle emitters are parsed (see M2EffectsLoader).
+		this.effects = M2EffectsLoader.parse_md20_effects(this, this.data, ofs, md21End);
+		for (const issue of this.effects.issues)
+			log.write('M2 effects (%s): %s', this.name, issue);
 	}
 
 	parseChunk_MD21_bones(ofs) {
