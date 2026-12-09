@@ -1069,6 +1069,86 @@ class M2RendererGL {
 		// calculate all bones
 		for (let i = 0; i < bone_count; i++)
 			calc_bone(i);
+
+		this._store_billboard_base(bone_count);
+	}
+
+	/**
+	 * Remember the animated matrices of billboard bones. Billboarding depends
+	 * on the camera, so it is applied at draw time from this copy.
+	 */
+	_store_billboard_base(bone_count) {
+		if (this._billboard_bones === undefined) {
+			const list = [];
+			for (let i = 0; i < bone_count; i++) {
+				// 0x8: spherical billboard
+				if ((this.bones[i].flags & 0x8) !== 0)
+					list.push(i);
+			}
+
+			this._billboard_bones = list;
+			this._billboard_base = new Float32Array(list.length * 16);
+		}
+
+		const list = this._billboard_bones;
+		for (let i = 0; i < list.length; i++) {
+			const o = list[i] * 16;
+			this._billboard_base.set(this.bone_matrices.subarray(o, o + 16), i * 16);
+		}
+	}
+
+	/**
+	 * Turn billboard bones towards the camera: the bone keeps its pivot
+	 * position and scale, its axes are replaced by the camera's.
+	 * @param {Float32Array} view_matrix
+	 */
+	_apply_billboards(view_matrix) {
+		const list = this._billboard_bones;
+		if (!list || list.length === 0 || this.use_external_bones)
+			return;
+
+		const model = this.model_matrix;
+
+		// camera right / up / back in model space: rows of the model-view rotation
+		const row = (r, out) => {
+			const x = view_matrix[r] * model[0] + view_matrix[4 + r] * model[1] + view_matrix[8 + r] * model[2];
+			const y = view_matrix[r] * model[4] + view_matrix[4 + r] * model[5] + view_matrix[8 + r] * model[6];
+			const z = view_matrix[r] * model[8] + view_matrix[4 + r] * model[9] + view_matrix[8 + r] * model[10];
+			const l = Math.hypot(x, y, z) || 1;
+			out[0] = x / l; out[1] = y / l; out[2] = z / l;
+		};
+
+		const right = [0, 0, 0], up = [0, 0, 0], back = [0, 0, 0];
+		row(0, right);
+		row(1, up);
+		row(2, back);
+
+		for (let i = 0; i < list.length; i++) {
+			const base = this._billboard_base.subarray(i * 16, i * 16 + 16);
+			const out = this.bone_matrices.subarray(list[i] * 16, list[i] * 16 + 16);
+			const pivot = this.bones[list[i]].pivot;
+			const px = pivot[0], py = pivot[1], pz = pivot[2];
+
+			// where the pivot ends up, and the bone's scale per axis
+			const wx = base[0] * px + base[4] * py + base[8] * pz + base[12];
+			const wy = base[1] * px + base[5] * py + base[9] * pz + base[13];
+			const wz = base[2] * px + base[6] * py + base[10] * pz + base[14];
+			const sx = Math.hypot(base[0], base[1], base[2]);
+			const sy = Math.hypot(base[4], base[5], base[6]);
+			const sz = Math.hypot(base[8], base[9], base[10]);
+
+			// model space here is WoW's with Y up: local X faces the camera,
+			// local Y is screen up, local Z is screen left
+			out[0] = back[0] * sx; out[1] = back[1] * sx; out[2] = back[2] * sx; out[3] = 0;
+			out[4] = up[0] * sy; out[5] = up[1] * sy; out[6] = up[2] * sy; out[7] = 0;
+			out[8] = -right[0] * sz; out[9] = -right[1] * sz; out[10] = -right[2] * sz; out[11] = 0;
+
+			// keep the pivot in place: translation = world pivot - R * pivot
+			out[12] = wx - (out[0] * px + out[4] * py + out[8] * pz);
+			out[13] = wy - (out[1] * px + out[5] * py + out[9] * pz);
+			out[14] = wz - (out[2] * px + out[6] * py + out[10] * pz);
+			out[15] = 1;
+		}
 	}
 
 	_find_time_index(currtime, times) {
@@ -1547,6 +1627,7 @@ class M2RendererGL {
 
 		const ubo = this.ubos[0];
 		const bone_count = this.bones ? Math.min(this.bones.length, this.bone_matrices.length / 16) : 0;
+		this._apply_billboards(view_matrix);
 		shader.set_uniform_1i('u_bone_count', bone_count);
 		if (bone_count)
 			ubo.ubo.upload_range(ubo.offsets[0], bone_count * 16 * 4);
