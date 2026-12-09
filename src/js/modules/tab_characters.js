@@ -675,7 +675,15 @@ async function update_equipment_models(core) {
 		// split models into attachment vs collection
 		// attachment models: up to attachment_ids.length models get attached
 		// collection models: remaining models render at origin with shared bones
-		const attachment_model_count = Math.min(display.models.length, attachment_ids.length);
+		let attachment_model_count = Math.min(display.models.length, attachment_ids.length);
+
+		// a waist item has a buckle model only sometimes; a model from the
+		// collections folder is skinned to the character and never attached
+		if (slot_id === 6) {
+			const first_name = listfile.getByID(display.models[0]) ?? '';
+			if (first_name.includes('/collections/'))
+				attachment_model_count = 0;
+		}
 		const collection_start_index = attachment_model_count;
 
 		// load attachment models
