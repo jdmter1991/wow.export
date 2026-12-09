@@ -234,12 +234,16 @@ class ParticleEmitter {
 		this.cols = Math.max(1, def.textureCols);
 		this.cells = this.rows * this.cols;
 
-		this.bone_local = (def.flags & (PARTICLE_FLAGS.DO_NOT_TRAIL | PARTICLE_FLAGS.PINNED)) !== 0;
+		// without the world-space flag, particles live in the bone's space and move with it
+		this.bone_local = (def.flags & PARTICLE_FLAGS.WORLD_SPACE) === 0;
+		this.velocity_orient = (def.flags & PARTICLE_FLAGS.VELOCITY_ORIENT) !== 0;
+		this.inherit_bone_scale = (def.flags & PARTICLE_FLAGS.INHERIT_BONE_SCALE) !== 0;
+		this.clamp_tail = (def.flags & PARTICLE_FLAGS.CLAMP_TAIL_TO_AGE) !== 0;
 		this.xy_quad = (def.flags & PARTICLE_FLAGS.XY_QUAD) !== 0;
 		this.random_cell = (def.flags & (PARTICLE_FLAGS.RANDOM_TEXTURE | PARTICLE_FLAGS.RANDOM_FLIPBOOK_START)) !== 0;
 
-		const tail_flag = (def.flags & PARTICLE_FLAGS.INWARD) !== 0;
-		const head_flag = (def.flags & PARTICLE_FLAGS.OUTWARD) !== 0;
+		const tail_flag = (def.flags & PARTICLE_FLAGS.TAIL_STYLE) !== 0;
+		const head_flag = (def.flags & PARTICLE_FLAGS.HEAD_STYLE) !== 0;
 		this.draw_tail = tail_flag || def.headOrTail === 1 || def.headOrTail === 2;
 		this.draw_head = head_flag || def.headOrTail === 2 || !this.draw_tail;
 
@@ -286,7 +290,8 @@ class ParticleEmitter {
 
 		const m = this.bone_valid && (this.bone + 1) * 16 <= bone_matrices.length ? bone_matrices.subarray(this.bone * 16, this.bone * 16 + 16) : IDENTITY;
 		this.matrix = m;
-		this.emitter_scale = Math.hypot(m[0], m[1], m[2]) || 1;
+		// size follows the bone only when asked to, and then by the square root of its scale
+		this.emitter_scale = this.inherit_bone_scale ? Math.sqrt(Math.hypot(m[0], m[1], m[2]) || 1) : 1;
 
 		// gravity in model space (Y up)
 		let gx = 0, gy = 0, gz = 0;
@@ -305,12 +310,10 @@ class ParticleEmitter {
 				mag = -mag;
 			}
 
-			// WoW (x, y, z) -> (x, z, -y); the vector is the direction of the pull
+			// the decoded vector is the acceleration itself; WoW (x, y, z) -> (x, z, -y)
 			gx = dx * mag;
 			gy = dz * mag;
 			gz = -dy * mag;
-
-			gx = -gx; gy = -gy; gz = -gz;
 		} else {
 			gy = -gravity;
 		}
@@ -333,21 +336,19 @@ class ParticleEmitter {
 
 			data[o + P_AGE] = age;
 
-			let vx = data[o + P_VX] + gx * TICK;
-			let vy = data[o + P_VY] + gy * TICK;
-			let vz = data[o + P_VZ] + gz * TICK;
-
-			if (drag !== 0) {
-				const k = Math.max(0, 1 - drag * TICK);
-				vx *= k; vy *= k; vz *= k;
-			}
+			const vx = data[o + P_VX] + gx * TICK;
+			const vy = data[o + P_VY] + gy * TICK;
+			const vz = data[o + P_VZ] + gz * TICK;
 
 			data[o + P_VX] = vx;
 			data[o + P_VY] = vy;
 			data[o + P_VZ] = vz;
-			data[o + P_PX] += vx * TICK;
-			data[o + P_PY] += vy * TICK;
-			data[o + P_PZ] += vz * TICK;
+
+			// drag: speed falls off as exp(-drag * age)
+			const k = drag !== 0 ? Math.exp(-drag * age) * TICK : TICK;
+			data[o + P_PX] += vx * k;
+			data[o + P_PY] += vy * k;
+			data[o + P_PZ] += vz * k;
 			i++;
 		}
 
@@ -367,7 +368,10 @@ class ParticleEmitter {
 			return;
 		}
 
-		const rate = sample_track(def.emissionRate, anim_index, time_ms, clock, 0);
+		let rate = sample_track(def.emissionRate, anim_index, time_ms, clock, 0);
+		if (def.emissionRateVary !== 0)
+			rate += def.emissionRateVary * (make_rng(hash3(this.index + 1, tick, 0x7FFF))() * 2 - 1);
+
 		if (rate <= 0)
 			return;
 
@@ -399,7 +403,7 @@ class ParticleEmitter {
 			let lx = 0, ly = 0, lz = 0, dx = 0, dy = 0, dz = 1;
 
 			if (def.emitterType === 2) {
-				const radius = length + (width - length) * rnd();
+				const radius = length + (width - length) * rnd(); // length: minimum radius, width: maximum
 				const polar = vertical * r11();
 				const azimuth = horizontal * r11();
 				const cp = Math.cos(polar);
@@ -416,7 +420,7 @@ class ParticleEmitter {
 					const ox = lx, oy = ly, oz = lz - z_source;
 					const len = Math.hypot(ox, oy, oz) || 1;
 					dx = ox / len; dy = oy / len; dz = oz / len;
-				} else if ((def.flags & 0x100) !== 0) {
+				} else if ((def.flags & PARTICLE_FLAGS.HEMISPHERE_UP) !== 0) {
 					dx = 0; dy = 0; dz = 1;
 				}
 			} else {
@@ -482,9 +486,11 @@ class ParticleEmitter {
 
 			const sv = r11();
 			data[o + P_SX] = Math.max(0, 1 + def.scaleVary[0] * sv);
-			data[o + P_SY] = Math.max(0, 1 + def.scaleVary[1] * ((def.flags & PARTICLE_FLAGS.SCALE_VARY_INDEPENDENT) !== 0 ? r11() : sv));
+			data[o + P_SY] = (def.flags & PARTICLE_FLAGS.UNSCALED_SIZE_VARIATION) !== 0 ? Math.max(0, 1 + def.scaleVary[1] * r11()) : data[o + P_SX];
 			data[o + P_SPIN0] = def.baseSpin + def.baseSpinVary * r11();
 			data[o + P_SPINRATE] = def.spin + def.spinVary * r11();
+			if ((def.flags & PARTICLE_FLAGS.NEGATE_SPIN_RANDOM) !== 0 && rnd() < 0.5)
+				data[o + P_SPINRATE] = -data[o + P_SPINRATE];
 			data[o + P_CELL] = this.random_cell ? Math.floor(rnd() * this.cells) : 0;
 
 			this.count++;
@@ -541,8 +547,8 @@ class ParticleEmitter {
 			bx /= lb; by /= lb; bz /= lb;
 		}
 
-		const rot = def.textureTileRotation;
 		const emitter_scale = this.emitter_scale;
+		const drag = def.drag;
 		let quads = 0;
 		let w = offset;
 
@@ -575,9 +581,10 @@ class ParticleEmitter {
 			const alpha = sample_part_scalar(def.alphaTrack, t, 1) * def.alphaMult;
 
 			sample_part_vec(def.scaleTrack, t, scale, 2, 1);
-			// the scale track gives the full width and height of the quad
-			const sx = scale[0] * data[o + P_SX] * emitter_scale * 0.5;
-			const sy = scale[1] * data[o + P_SY] * emitter_scale * 0.5;
+			// the scale track gives the half-extent of the quad (checked against the
+			// Varian's Blade orb, which fills the hole in the hilt at mid life)
+			const sx = scale[0] * data[o + P_SX] * emitter_scale;
+			const sy = scale[1] * data[o + P_SY] * emitter_scale;
 
 			let px = data[o + P_PX], py = data[o + P_PY], pz = data[o + P_PZ];
 			let vx = data[o + P_VX], vy = data[o + P_VY], vz = data[o + P_VZ];
@@ -597,21 +604,36 @@ class ParticleEmitter {
 				const u0 = (cell % cols) / cols, v0 = Math.floor(cell / cols) / rows;
 				const u1 = u0 + 1 / cols, v1 = v0 + 1 / rows;
 
-				const angle = data[o + P_SPIN0] + data[o + P_SPINRATE] * age;
-				const ca = Math.cos(angle), sa = Math.sin(angle);
+				let hx, hy, hz, kx, ky, kz;
+				let oriented = false;
 
-				// rotated half-axes
-				const hx = (ax * ca + bx * sa) * sx, hy = (ay * ca + by * sa) * sx, hz = (az * ca + bz * sa) * sx;
-				const kx = (bx * ca - ax * sa) * sy, ky = (by * ca - ay * sa) * sy, kz = (bz * ca - az * sa) * sy;
+				if (this.velocity_orient) {
+					// long axis along the velocity as seen on screen
+					const d = vx * fx + vy * fy + vz * fz;
+					let qx = vx - fx * d, qy = vy - fy * d, qz = vz - fz * d;
+					const ql = Math.hypot(qx, qy, qz);
+					if (ql > 1e-5) {
+						qx /= ql; qy /= ql; qz /= ql;
+						hx = qx * sx; hy = qy * sx; hz = qz * sx;
+						// perpendicular in the screen plane
+						kx = (fy * qz - fz * qy) * sy; ky = (fz * qx - fx * qz) * sy; kz = (fx * qy - fy * qx) * sy;
+						oriented = true;
+					}
+				}
 
-				// corner uvs: bottom-left, bottom-right, top-right, top-left, turned by the tile rotation
-				const cu = [u0, u1, u1, u0], cv = [v1, v1, v0, v0];
-				const shift = ((rot % 4) + 4) % 4;
+				if (!oriented) {
+					const angle = data[o + P_SPIN0] + data[o + P_SPINRATE] * age;
+					const ca = Math.cos(angle), sa = Math.sin(angle);
 
-				put(px - hx - kx, py - hy - ky, pz - hz - kz, cu[shift % 4], cv[shift % 4], alpha);
-				put(px + hx - kx, py + hy - ky, pz + hz - kz, cu[(1 + shift) % 4], cv[(1 + shift) % 4], alpha);
-				put(px + hx + kx, py + hy + ky, pz + hz + kz, cu[(2 + shift) % 4], cv[(2 + shift) % 4], alpha);
-				put(px - hx + kx, py - hy + ky, pz - hz + kz, cu[(3 + shift) % 4], cv[(3 + shift) % 4], alpha);
+					// rotated half-axes
+					hx = (ax * ca + bx * sa) * sx; hy = (ay * ca + by * sa) * sx; hz = (az * ca + bz * sa) * sx;
+					kx = (bx * ca - ax * sa) * sy; ky = (by * ca - ay * sa) * sy; kz = (bz * ca - az * sa) * sy;
+				}
+
+				put(px - hx - kx, py - hy - ky, pz - hz - kz, u0, v1, alpha);
+				put(px + hx - kx, py + hy - ky, pz + hz - kz, u1, v1, alpha);
+				put(px + hx + kx, py + hy + ky, pz + hz + kz, u1, v0, alpha);
+				put(px - hx + kx, py - hy + ky, pz - hz + kz, u0, v0, alpha);
 				quads++;
 			}
 
@@ -621,7 +643,8 @@ class ParticleEmitter {
 				const u1 = u0 + 1 / cols, v1 = v0 + 1 / rows;
 
 				// from the particle back along its path
-				const reach = Math.min(age, def.tailLength);
+				const fall = drag !== 0 ? Math.exp(-drag * age) : 1;
+				const reach = (this.clamp_tail ? Math.min(age, def.tailLength) : def.tailLength) * fall;
 				const tx = -vx * reach, ty = -vy * reach, tz = -vz * reach;
 
 				// width axis: perpendicular to the tail, in the screen plane

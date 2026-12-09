@@ -24,25 +24,35 @@ const TRACK_SIZE = 20;
 
 const VALUE_SIZES = { float: 4, float2: 8, float3: 12, uint16: 2, fixed16: 2, uint8: 1, int16: 2, uint32: 4 };
 
+// names follow the public format documentation (wowdev.wiki/M2#Particle_Flags)
 const PARTICLE_FLAGS = {
-	LIT: 0x1,
-	WORLD_UP: 0x8,
-	DO_NOT_TRAIL: 0x10,
-	UNLIT: 0x20,
-	BURST_MULTIPLIER: 0x40,
-	MODEL_SPACE: 0x80,
-	RANDOM_SPAWN: 0x200,
-	PINNED: 0x400,
+	SHADED: 0x1,
+	SORT_PARTICLES: 0x2,
+	VELOCITY_ORIENT: 0x4,
+	UNFOGGED: 0x8,
+	WORLD_SPACE: 0x10,
+	INHERIT_BONE_SCALE: 0x20,
+	INHERIT_VELOCITY: 0x40,
+	IMPLOSION_FILTER: 0x80,
+	HEMISPHERE_UP: 0x100,
+	NEGATE_SPIN_RANDOM: 0x200,
+	CLAMP_TAIL_TO_AGE: 0x400,
 	XY_QUAD: 0x1000,
-	CLAMP_TO_GROUND: 0x2000,
+	PROJECT_PARTICLE: 0x2000,
+	FOLLOW_POSITION: 0x4000,
+	SQUIRT: 0x8000,
 	RANDOM_TEXTURE: 0x10000,
-	OUTWARD: 0x20000,
-	INWARD: 0x40000,
-	SCALE_VARY_INDEPENDENT: 0x80000,
+	HEAD_STYLE: 0x20000,
+	TAIL_STYLE: 0x40000,
+	UNSCALED_SIZE_VARIATION: 0x80000,
+	REFRACTION: 0x100000,
 	RANDOM_FLIPBOOK_START: 0x200000,
 	COMPRESSED_GRAVITY: 0x800000,
 	BONE_GENERATOR: 0x1000000,
-	MULTI_TEXTURE: 0x10000000
+	MULTI_TEXTURE: 0x10000000,
+	MULTI_TEXTURE_MODX4: 0x20000000,
+	MULTI_TEXTURE_3_COLORS: 0x40000000,
+	DYNAMIC_WIND: 0x80000000
 };
 
 const EMITTER_TYPES = { 1: 'plane', 2: 'sphere', 3: 'spline', 4: 'bone' };
@@ -326,7 +336,7 @@ const read_particle = (r, index, struct_size) => {
 		p.headOrTail = b1;
 	}
 
-	p.textureTileRotation = data.readInt16LE();
+	p.priorityPlane = data.readInt16LE();
 	p.textureRows = data.readUInt16LE();
 	p.textureCols = data.readUInt16LE();
 
@@ -343,8 +353,9 @@ const read_particle = (r, index, struct_size) => {
 	p.lifespanVary = data.readFloatLE();
 	p.emissionRate = r.read_track('float', 'emission rate');
 	p.emissionRateVary = data.readFloatLE();
-	p.emissionAreaLength = r.read_track('float', 'emission area length');
+	// plane: width and length of the area; sphere: maximum and minimum radius
 	p.emissionAreaWidth = r.read_track('float', 'emission area width');
+	p.emissionAreaLength = r.read_track('float', 'emission area length');
 	p.zSource = r.read_track('float', 'z source');
 
 	p.colorTrack = r.read_part_track('float3', 'color');
@@ -358,7 +369,7 @@ const read_particle = (r, index, struct_size) => {
 	p.twinkleSpeed = data.readFloatLE();
 	p.twinklePercent = data.readFloatLE();
 	p.twinkleScale = data.readFloatLE(2);
-	p.burstMultiplier = data.readFloatLE();
+	p.inheritVelocityScale = data.readFloatLE();
 	p.drag = data.readFloatLE();
 	p.baseSpin = data.readFloatLE();
 	p.baseSpinVary = data.readFloatLE();
@@ -638,7 +649,7 @@ const parse_chunk_pgd1 = (effects, data, chunk_size) => {
  */
 const PARTICLE_TRACKS = [
 	'emissionSpeed', 'speedVariation', 'verticalRange', 'horizontalRange', 'gravity', 'lifespan',
-	'emissionRate', 'emissionAreaLength', 'emissionAreaWidth', 'zSource', 'enabled'
+	'emissionRate', 'emissionAreaWidth', 'emissionAreaLength', 'zSource', 'enabled'
 ];
 
 const RIBBON_TRACKS = ['color', 'alpha', 'heightAbove', 'heightBelow', 'texSlot', 'visibility'];
