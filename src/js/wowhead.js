@@ -7,22 +7,27 @@
 const charset = '0zMcmVokRsaqbdrfwihuGINALpTjnyxtgevElBCDFHJKOPQSUWXYZ123456';
 
 // wowhead paperdoll slot index -> our slot id
-// wowhead order: head, shoulder, back, chest, shirt, tabard, wrist, hands, waist, legs, feet, main, off
+// wowhead order: head, shoulder, back, chest, shirt, wrist, hands, waist, legs, feet, tabard, main, off
+// (checked against a link where the slot marker after the chest lands on the
+// wrists and the marker before the weapons is 11)
 const WOWHEAD_SLOT_TO_SLOT_ID = {
 	1: 1,   // head
 	2: 3,   // shoulders
 	3: 15,  // back
 	4: 5,   // chest
 	5: 4,   // shirt
-	6: 19,  // tabard
-	7: 9,   // wrists
-	8: 10,  // hands
-	9: 6,   // waist
-	10: 7,  // legs
-	11: 8,  // feet
+	6: 9,   // wrists
+	7: 10,  // hands
+	8: 6,   // waist
+	9: 7,   // legs
+	10: 8,  // feet
+	11: 19, // tabard
 	12: 16, // main-hand
 	13: 17  // off-hand
 };
+
+// item ids are far below this; a larger value means the segment carries a prefix
+const MAX_ITEM_ID = 1000000;
 
 function decode(str) {
 	if (!str)
@@ -142,8 +147,13 @@ function parse_v15(segments, version) {
 				continue;
 			}
 
-			// decode item
-			const item_id = decode(seg);
+			// decode item; the first equipment segment can be prefixed with the
+			// last customization choice, which would otherwise corrupt the id
+			let item_id = decode(seg);
+			while (item_id >= MAX_ITEM_ID && seg.length > 1) {
+				seg = seg.substring(1);
+				item_id = decode(seg);
+			}
 
 			if (item_id > 0 && wh_slot <= 13) {
 				const slot_id = WOWHEAD_SLOT_TO_SLOT_ID[wh_slot];
