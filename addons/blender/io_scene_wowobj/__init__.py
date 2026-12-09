@@ -21,7 +21,7 @@
 bl_info = {
     'name': 'Import WoW OBJ files with doodads',
     'author': 'Marlamin, Kruithne',
-    'version': (0, 3, 16),
+    'version': (0, 3, 17),
     'blender': (5, 0, 0),
     'location': 'File > Import-Export > Import WoW Object (.obj)',
     'description': 'Import OBJ files exported by wow.export with WMOs and doodads',
@@ -34,6 +34,10 @@ if 'bpy' in locals():
     import importlib
     if 'import_wowobj' in locals():
         importlib.reload(import_wowobj)
+    if 'effects_sim' in locals():
+        importlib.reload(effects_sim)
+    if 'effects' in locals():
+        importlib.reload(effects)
 
 import bpy
 import bpy.utils.previews
@@ -226,6 +230,13 @@ class WOWEXPORT_OT_import_last_export(bpy.types.Operator):
                             if os.path.exists(file_path):
                                 bpy.ops.import_scene.gltf(filepath=file_path)
                                 imported_count += 1
+
+                                # particle and ribbon effects, when the model was exported with them
+                                try:
+                                    from . import effects
+                                    effects.import_for_model(file_path, list(context.selected_objects), self.report)
+                                except Exception as e:
+                                    self.report({'WARNING'}, f'Effects not imported for {file_path}: {e}')
                             else:
                                 self.report({'WARNING'}, f'File not found: {file_path}')
                             matched = True
@@ -278,6 +289,12 @@ class WOWEXPORT_PT_sidebar_panel(bpy.types.Panel):
         layout.operator('wowexport.import_dialog')
         layout.operator('wowexport.import_last_export')
 
+        layout.separator()
+        layout.label(text='Effects')
+        layout.operator('wowexport.import_effects')
+        layout.operator('wowexport.rebuild_effects')
+        layout.operator('wowexport.export_effects')
+
 
 classes = (
     ImportWoWOBJ,
@@ -293,6 +310,9 @@ def register():
         register_class(cls)
     bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
 
+    from . import effects
+    effects.register()
+
     pcoll = bpy.utils.previews.new()
     logo_path = os.path.join(os.path.dirname(__file__), 'logo.png')
     if os.path.exists(logo_path):
@@ -303,6 +323,10 @@ def register():
 def unregister():
     from bpy.utils import unregister_class
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
+
+    from . import effects
+    effects.unregister()
+
     for cls in reversed(classes):
         unregister_class(cls)
 

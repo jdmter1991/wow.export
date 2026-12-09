@@ -16,6 +16,8 @@ const OBJWriter = require('../writers/OBJWriter');
 const MTLWriter = require('../writers/MTLWriter');
 const STLWriter = require('../writers/STLWriter');
 const JSONWriter = require('../writers/JSONWriter');
+const BoneMapper = require('../BoneMapper');
+const { build_effects_export } = require('./M2EffectsExport');
 const GLTFWriter = require('../writers/GLTFWriter');
 const GeosetMapper = require('../GeosetMapper');
 const ExportHelper = require('../../casc/export-helper');
@@ -401,7 +403,60 @@ class M2Exporter {
 			}
 		}
 
+		await this.exportEffects(outGLTF, textureMap, { bones: gltf.bones, animations: gltf.animations });
+
 		await gltf.write(core.view.config.overwriteFiles, format);
+	}
+
+	/**
+	 * Write the effects sidecar (particle and ribbon emitters) next to an
+	 * exported model: <model>_effects.json. Nothing is written for a model
+	 * without emitters or when the option is turned off.
+	 * @param {string} out Path of the exported model file.
+	 * @param {Map} textureMap Result of exportTextures (fileDataID -> entry).
+	 * @param {object} [skeleton] { bones, animations } used by the exported skeleton.
+	 * @returns {Promise<string|null>} Path of the sidecar, or null.
+	 */
+	async exportEffects(out, textureMap, skeleton) {
+		if (core.view.config.modelsExportEffects === false)
+			return null;
+
+		await this.m2.load();
+
+		const bones = skeleton?.bones ?? this.m2.bones ?? [];
+		const bone_names = bones.map((bone, i) => BoneMapper.get_bone_name(bone.boneID, i, bone.boneNameCRC));
+
+		// texture index -> exported file, relative to the model
+		const texture_files = new Map();
+		const textures = this.m2.textures ?? [];
+		for (let i = 0; i < textures.length; i++) {
+			const entry = textureMap?.get?.(textures[i].fileDataID);
+			if (entry?.matPathRelative)
+				texture_files.set(i, entry.matPathRelative);
+		}
+
+		const data = build_effects_export(this.m2, {
+			textureFiles: texture_files,
+			boneNames: bone_names,
+			skeleton: { bones, animations: skeleton?.animations ?? this.m2.animations }
+		});
+
+		if (data === null)
+			return null;
+
+		const missing = data.textures.filter(t => t.file === null && t.fileDataID > 0).length;
+		if (missing > 0)
+			data.issues.push(missing + ' effect texture(s) were not exported as files (texture export disabled or embedded in a GLB)');
+
+		const ext = path.extname(out);
+		const out_file = out.slice(0, out.length - ext.length) + '_effects.json';
+		const json = new JSONWriter(out_file);
+		for (const [key, value] of Object.entries(data))
+			json.addProperty(key, value);
+
+		await json.write(core.view.config.overwriteFiles);
+		log.write('Exported %d particle and %d ribbon emitter(s) of %s -> %s', data.particles.length, data.ribbons.length, this.m2.name, out_file);
+		return out_file;
 	}
 
 	/**
@@ -888,6 +943,10 @@ class M2Exporter {
 
 		await mtl.write(config.overwriteFiles);
 		fileManifest?.push({ type: 'MTL', fileDataID: this.fileDataID, file: mtl.out });
+
+		const effects_file = await this.exportEffects(out, validTextures);
+		if (effects_file)
+			fileManifest?.push({ type: 'EFFECTS', fileDataID: this.fileDataID, file: effects_file });
 
 		if (exportCollision) {
 			const phys = new OBJWriter(ExportHelper.replaceExtension(out, '.phys.obj'));

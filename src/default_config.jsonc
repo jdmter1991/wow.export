@@ -68,6 +68,7 @@
 	"modelViewerShowParticles": true,
 	"modelViewerShowRibbons": true,
 	"modelViewerMaxParticles": 4096,
+	"modelsExportEffects": true,
 	"modelViewerShowTextures": true,
 	"modelViewerNearClip": 0.01,
 	"modelViewerFarClip": 2000,
