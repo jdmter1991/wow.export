@@ -558,9 +558,11 @@ class M2RendererGL {
 			vertex_view.setFloat32(offset + 32, m2.uv[uv_idx], true);
 			vertex_view.setFloat32(offset + 36, m2.uv[uv_idx + 1], true);
 
-			// texcoord2 (y-flipped for opengl bottom-left origin)
+			// texcoord2: used as authored, exactly like texcoord. Textures are
+			// uploaded top row first, so no flip is needed; flipping only this set
+			// mirrored second-layer textures and reversed their scrolling.
 			vertex_view.setFloat32(offset + 40, m2.uv2[uv_idx], true);
-			vertex_view.setFloat32(offset + 44, 1 - m2.uv2[uv_idx + 1], true);
+			vertex_view.setFloat32(offset + 44, m2.uv2[uv_idx + 1], true);
 		}
 
 		// map triangle indices

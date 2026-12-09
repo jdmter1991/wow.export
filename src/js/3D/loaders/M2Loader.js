@@ -364,7 +364,7 @@ class M2Loader {
 		this.parseChunk_MD21_materials(ofs);
 		this.data.move(2 * 4); // boneCombos
 		this.parseChunk_MD21_textureCombos(ofs);
-		this.data.move(8); // textureTransformBoneMap
+		this.parseChunk_MD21_textureCoordCombos(ofs);
 		this.parseChunk_MD21_transparencyLookup(ofs);
 		this.parseChunk_MD21_textureTransformLookup(ofs);
 		this.parseChunk_MD21_collision(ofs);
@@ -804,6 +804,21 @@ class M2Loader {
 			textures[i] = texture;
 		}
 
+		this.data.seek(base);
+	}
+
+	/**
+	 * Parse the texture coordinate combos from an MD21 chunk: which UV set
+	 * (0, 1, or -1 for environment mapping) each texture of a texture unit uses.
+	 * @param {number} ofs
+	 */
+	parseChunk_MD21_textureCoordCombos(ofs) {
+		const count = this.data.readUInt32LE();
+		const offset = this.data.readUInt32LE();
+
+		const base = this.data.offset;
+		this.data.seek(offset + ofs);
+		this.textureCoordCombos = this.data.readInt16LE(count);
 		this.data.seek(base);
 	}
 
