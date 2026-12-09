@@ -201,6 +201,22 @@ class M2EffectsRendererGL {
 		this.last_anim_time = target;
 	}
 
+	/**
+	 * Blend state for an M2 blend value. Additive modes use (ONE, ONE) on all
+	 * channels; the shader premultiplies (see m2_effect.fragment.shader).
+	 */
+	_apply_blend(blend) {
+		const gl = this.gl;
+		const ctx = this.ctx;
+
+		if (blend === 3 || blend === 4) {
+			ctx.set_blend(true);
+			ctx.set_blend_func_separate(gl.ONE, gl.ONE, gl.ONE, gl.ONE);
+		} else {
+			ctx.apply_blend_mode(M2BLEND_TO_EGX[blend]);
+		}
+	}
+
 	_bind_texture(index, unit) {
 		const owner = this.owner;
 		const texture = owner.textures.get(index);
@@ -295,7 +311,7 @@ class M2EffectsRendererGL {
 				shader.set_uniform_1i('u_texture_count', texture_count);
 				shader.set_uniform_1i('u_blend_mode', blend);
 
-				ctx.apply_blend_mode(M2BLEND_TO_EGX[blend]);
+				this._apply_blend(blend);
 				// effects never occlude: only opaque and alpha-keyed emitters write depth
 				ctx.set_depth_write(blend < 2);
 
@@ -329,7 +345,7 @@ class M2EffectsRendererGL {
 				shader.set_uniform_1i('u_texture_count', 1);
 				shader.set_uniform_1i('u_blend_mode', blend);
 
-				ctx.apply_blend_mode(M2BLEND_TO_EGX[blend]);
+				this._apply_blend(blend);
 				ctx.set_depth_write(blend < 2);
 
 				gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, batch.vao.ebo);

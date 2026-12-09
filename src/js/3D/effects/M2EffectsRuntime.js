@@ -575,8 +575,9 @@ class ParticleEmitter {
 			const alpha = sample_part_scalar(def.alphaTrack, t, 1) * def.alphaMult;
 
 			sample_part_vec(def.scaleTrack, t, scale, 2, 1);
-			const sx = scale[0] * data[o + P_SX] * emitter_scale;
-			const sy = scale[1] * data[o + P_SY] * emitter_scale;
+			// the scale track gives the full width and height of the quad
+			const sx = scale[0] * data[o + P_SX] * emitter_scale * 0.5;
+			const sy = scale[1] * data[o + P_SY] * emitter_scale * 0.5;
 
 			let px = data[o + P_PX], py = data[o + P_PY], pz = data[o + P_PZ];
 			let vx = data[o + P_VX], vy = data[o + P_VY], vz = data[o + P_VZ];

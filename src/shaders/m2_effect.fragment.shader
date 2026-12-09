@@ -32,5 +32,15 @@ void main() {
 	if (u_blend_mode >= 2 && color.a <= 0.0 && u_blend_mode != 3)
 		discard;
 
+	// Additive modes are drawn with a (ONE, ONE) blend. The preview canvas is
+	// transparent, so the glow also has to add opacity or it would only be
+	// visible where it overlaps the model.
+	if (u_blend_mode == 4) {
+		vec3 rgb = color.rgb * color.a;
+		color = vec4(rgb, min(1.0, max(rgb.r, max(rgb.g, rgb.b))));
+	} else if (u_blend_mode == 3) {
+		color = vec4(color.rgb, min(1.0, max(color.r, max(color.g, color.b))));
+	}
+
 	frag_color = color;
 }

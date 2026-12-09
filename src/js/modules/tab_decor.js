@@ -331,6 +331,18 @@ module.exports = {
 					<input type="checkbox" v-model="$core.view.config.modelViewerShowBones"/>
 					<span>Show Bones</span>
 				</label>
+				<label class="ui-checkbox" title="Show all special effects (particle and ribbon emitters)">
+					<input type="checkbox" v-model="$core.view.config.modelViewerShowEffects"/>
+					<span>Show Effects</span>
+				</label>
+				<label class="ui-checkbox" title="Show particle emitters" v-if="$core.view.config.modelViewerShowEffects">
+					<input type="checkbox" v-model="$core.view.config.modelViewerShowParticles"/>
+					<span>Particles</span>
+				</label>
+				<label class="ui-checkbox" title="Show ribbon emitters (trails)" v-if="$core.view.config.modelViewerShowEffects">
+					<input type="checkbox" v-model="$core.view.config.modelViewerShowRibbons"/>
+					<span>Ribbons</span>
+				</label>
 				<label class="ui-checkbox" title="Show model textures in the preview pane">
 					<input type="checkbox" v-model="$core.view.config.modelViewerShowTextures"/>
 					<span>Show Textures</span>
