@@ -244,6 +244,15 @@ module.exports = {
 
 			// update animation
 			const activeRenderer = this.context.getActiveRenderer?.();
+
+			// effect diagnostics for the side panel (about twice a second)
+			if (!this.context.useCharacterControls) {
+				this.effectStatsCounter = (this.effectStatsCounter || 0) + 1;
+				if (this.effectStatsCounter >= 30) {
+					this.effectStatsCounter = 0;
+					core.view.modelViewerEffectStats = activeRenderer?.getEffectStats?.() ?? null;
+				}
+			}
 			if (activeRenderer && activeRenderer.updateAnimation) {
 				activeRenderer.updateAnimation(deltaTime);
 

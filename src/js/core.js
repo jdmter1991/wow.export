@@ -140,6 +140,7 @@ const makeNewView = () => {
 		modelViewerAnimPaused: false, // Animation playback paused state.
 		modelViewerAnimFrame: 0, // Current animation frame.
 		modelViewerAnimFrameCount: 0, // Total frames in current animation.
+		modelViewerEffectStats: null, // Particle/ribbon diagnostics of the previewed model.
 		modelViewerWMOGroups: [], // Active WMO model group control.
 		modelViewerWMOSets: [], // Active WMO doodad set control.
 		modelViewerAutoAdjust: true, // Automatic camera adjustment.

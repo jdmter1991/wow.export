@@ -466,6 +466,22 @@ module.exports = {
 						<span>Split WMO Groups</span>
 					</label>
 				</template>
+				<template v-if="$core.view.modelViewerActiveType === 'm2' && $core.view.modelViewerEffectStats">
+					<span class="header">Effects</span>
+					<div style="font-size: 13px; line-height: 1.5; margin-bottom: 8px; user-select: text;">
+						<div>Particle emitters: {{ $core.view.modelViewerEffectStats.particleEmitters }} ({{ $core.view.modelViewerEffectStats.activeParticleEmitters }} active)</div>
+						<div>Live particles: {{ $core.view.modelViewerEffectStats.liveParticles }}</div>
+						<div>Ribbon emitters: {{ $core.view.modelViewerEffectStats.ribbonEmitters }} ({{ $core.view.modelViewerEffectStats.activeRibbonEmitters }} active)</div>
+						<div>Ribbon segments: {{ $core.view.modelViewerEffectStats.ribbonSegments }}</div>
+						<div v-if="$core.view.modelViewerEffectStats.skippedParticles > 0" style="color: #e8a33d;">Particles skipped at the limit: {{ $core.view.modelViewerEffectStats.skippedParticles }}</div>
+						<div v-for="line in $core.view.modelViewerEffectStats.limited" style="color: #e8a33d;">Limited: {{ line }}</div>
+						<div v-for="line in $core.view.modelViewerEffectStats.unsupported" style="color: #e8a33d;">Unsupported: {{ line }}</div>
+						<div v-for="line in $core.view.modelViewerEffectStats.approximate" style="color: #e8a33d;">Approximate: {{ line }}</div>
+						<div v-for="line in $core.view.modelViewerEffectStats.invalidBones" style="color: #e8a33d;">Invalid bone: {{ line }}</div>
+						<div v-for="tex in $core.view.modelViewerEffectStats.missingTextures" style="color: #e8a33d;">Missing texture: index {{ tex }}</div>
+						<div v-for="line in $core.view.modelViewerEffectStats.parseIssues" style="color: #e8a33d;">Data: {{ line }}</div>
+					</div>
+				</template>
 				<template v-if="$core.view.modelViewerActiveType === 'm2'">
 					<span class="header">Geosets</span>
 					<component :is="$components.Checkboxlist" :items="$core.view.modelViewerGeosets"></component>
