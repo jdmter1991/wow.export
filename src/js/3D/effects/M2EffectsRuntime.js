@@ -20,13 +20,15 @@ const { PARTICLE_FLAGS } = require('../loaders/M2EffectsLoader');
 const TICK = 1 / 60;
 const TICK_MS = 1000 / 60;
 
-const P_STRIDE = 16;
+const P_STRIDE = 24;
 const P_PX = 0, P_PY = 1, P_PZ = 2, P_VX = 3, P_VY = 4, P_VZ = 5, P_AGE = 6, P_LIFE = 7;
 const P_SX = 8, P_SY = 9, P_SPIN0 = 10, P_SPINRATE = 11, P_CELL = 12, P_OX = 13, P_OY = 14, P_OZ = 15;
+// multi-texture emitters: start offset and scroll speed of layers 2 and 3 (u, v each)
+const P_T1U = 16, P_T1V = 17, P_T2U = 18, P_T2V = 19, P_T1DU = 20, P_T1DV = 21, P_T2DU = 22, P_T2DV = 23;
 
 const R_STRIDE = 8;
 
-const VERTEX_FLOATS = 9; // position (3), uv (2), colour (4)
+const VERTEX_FLOATS = 13; // position (3), uv (2), colour (4), uv of layer 2 (2), uv of layer 3 (2)
 
 const DEFAULT_MAX_PARTICLES = 4096;
 const MAX_RIBBON_EDGES = 1024;
@@ -495,6 +497,14 @@ class ParticleEmitter {
 				data[o + P_SPINRATE] = -data[o + P_SPINRATE];
 			data[o + P_CELL] = this.random_cell ? Math.floor(rnd() * this.cells) : 0;
 
+			if (def.multiTexture) {
+				const mid = def.multiTextureParam0, range = def.multiTextureParam1;
+				data[o + P_T1U] = rnd(); data[o + P_T1V] = rnd();
+				data[o + P_T2U] = rnd(); data[o + P_T2V] = rnd();
+				data[o + P_T1DU] = mid[0][0] + range[0][0] * r11(); data[o + P_T1DV] = mid[0][1] + range[0][1] * r11();
+				data[o + P_T2DU] = mid[1][0] + range[1][0] * r11(); data[o + P_T2DV] = mid[1][1] + range[1][1] * r11();
+			}
+
 			this.count++;
 		}
 	}
@@ -554,10 +564,18 @@ class ParticleEmitter {
 		let quads = 0;
 		let w = offset;
 
-		const put = (x, y, z, u, v, a) => {
+		// layer uvs of the quad corner being written (multi-texture emitters)
+		const multi = def.multiTexture;
+		const s1 = def.multiTextureParamX[0] || 1, s2 = def.multiTextureParamX[1] || 1;
+		let o1u = 0, o1v = 0, o2u = 0, o2v = 0;
+
+		// cu, cv: corner of the whole quad (0 or 1), used by the scrolling layers
+		const put = (x, y, z, u, v, a, cu, cv) => {
 			out[w++] = x; out[w++] = y; out[w++] = z;
 			out[w++] = u; out[w++] = v;
 			out[w++] = color[0]; out[w++] = color[1]; out[w++] = color[2]; out[w++] = a;
+			out[w++] = cu * s1 + o1u; out[w++] = cv * s1 + o1v;
+			out[w++] = cu * s2 + o2u; out[w++] = cv * s2 + o2v;
 		};
 
 		for (let k = 0; k < n; k++) {
@@ -587,6 +605,11 @@ class ParticleEmitter {
 			// Varian's Blade orb, which fills the hole in the hilt at mid life)
 			const sx = scale[0] * data[o + P_SX] * emitter_scale;
 			const sy = scale[1] * data[o + P_SY] * emitter_scale;
+
+			if (multi) {
+				o1u = data[o + P_T1U] + data[o + P_T1DU] * age; o1v = data[o + P_T1V] + data[o + P_T1DV] * age;
+				o2u = data[o + P_T2U] + data[o + P_T2DU] * age; o2v = data[o + P_T2V] + data[o + P_T2DV] * age;
+			}
 
 			let px = data[o + P_PX], py = data[o + P_PY], pz = data[o + P_PZ];
 			let vx = data[o + P_VX], vy = data[o + P_VY], vz = data[o + P_VZ];
@@ -632,10 +655,10 @@ class ParticleEmitter {
 					kx = (bx * ca - ax * sa) * sy; ky = (by * ca - ay * sa) * sy; kz = (bz * ca - az * sa) * sy;
 				}
 
-				put(px - hx - kx, py - hy - ky, pz - hz - kz, u0, v1, alpha);
-				put(px + hx - kx, py + hy - ky, pz + hz - kz, u1, v1, alpha);
-				put(px + hx + kx, py + hy + ky, pz + hz + kz, u1, v0, alpha);
-				put(px - hx + kx, py - hy + ky, pz - hz + kz, u0, v0, alpha);
+				put(px - hx - kx, py - hy - ky, pz - hz - kz, u0, v1, alpha, 0, 1);
+				put(px + hx - kx, py + hy - ky, pz + hz - kz, u1, v1, alpha, 1, 1);
+				put(px + hx + kx, py + hy + ky, pz + hz + kz, u1, v0, alpha, 1, 0);
+				put(px - hx + kx, py - hy + ky, pz - hz + kz, u0, v0, alpha, 0, 0);
 				quads++;
 			}
 
@@ -655,10 +678,10 @@ class ParticleEmitter {
 				if (wl > 1e-6) {
 					wx = (wx / wl) * sx; wy = (wy / wl) * sx; wz = (wz / wl) * sx;
 
-					put(px - wx, py - wy, pz - wz, u0, v0, alpha);
-					put(px + wx, py + wy, pz + wz, u1, v0, alpha);
-					put(px + tx + wx, py + ty + wy, pz + tz + wz, u1, v1, alpha);
-					put(px + tx - wx, py + ty - wy, pz + tz - wz, u0, v1, alpha);
+					put(px - wx, py - wy, pz - wz, u0, v0, alpha, 0, 0);
+					put(px + wx, py + wy, pz + wz, u1, v0, alpha, 1, 0);
+					put(px + tx + wx, py + ty + wy, pz + tz + wz, u1, v1, alpha, 1, 1);
+					put(px + tx - wx, py + ty - wy, pz + tz - wz, u0, v1, alpha, 0, 1);
 					quads++;
 				}
 			}
@@ -808,6 +831,7 @@ class RibbonEmitter {
 			out[w++] = u_base + Math.min(1, data[o + 6] / this.life) * u_span;
 			out[w++] = top ? v0 : v1;
 			out[w++] = c[0]; out[w++] = c[1]; out[w++] = c[2]; out[w++] = alpha;
+			out[w++] = 0; out[w++] = 0; out[w++] = 0; out[w++] = 0;
 		};
 
 		for (let i = 0; i < n - 1; i++) {

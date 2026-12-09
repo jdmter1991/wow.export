@@ -326,6 +326,7 @@ const read_particle = (r, index, struct_size) => {
 	if (p.multiTexture) {
 		// three 5-bit texture indices packed into one value
 		p.textures = [texture & 0x1F, (texture >> 5) & 0x1F, (texture >> 10) & 0x1F];
+		// scale of the second and third texture layer (2.5 fixed point)
 		p.multiTextureParamX = [b0 / 32, b1 / 32];
 		p.particleType = 0;
 		p.headOrTail = 0;
@@ -388,6 +389,7 @@ const read_particle = (r, index, struct_size) => {
 	if (struct_size >= PARTICLE_SIZE_CATA) {
 		// 6.9 fixed point vectors
 		const fp = () => [data.readUInt16LE() / 512, data.readUInt16LE() / 512];
+		// scroll speed of the second and third texture layer: middle value and random range
 		p.multiTextureParam0 = [fp(), fp()];
 		p.multiTextureParam1 = [fp(), fp()];
 	} else {

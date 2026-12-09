@@ -53,6 +53,8 @@ class EffectBatch {
 		this.vao.set_attribute(0, 3, gl.FLOAT, false, VERTEX_BYTES, 0);
 		this.vao.set_attribute(1, 2, gl.FLOAT, false, VERTEX_BYTES, 12);
 		this.vao.set_attribute(2, 4, gl.FLOAT, false, VERTEX_BYTES, 20);
+		this.vao.set_attribute(3, 2, gl.FLOAT, false, VERTEX_BYTES, 36);
+		this.vao.set_attribute(4, 2, gl.FLOAT, false, VERTEX_BYTES, 44);
 
 		const indices = new Uint16Array(quads * 6);
 		for (let i = 0; i < quads; i++) {
@@ -346,6 +348,11 @@ class M2EffectsRendererGL {
 				shader.set_uniform_1i('u_texture_count', texture_count);
 				shader.set_uniform_1i('u_blend_mode', blend);
 
+				// multi-texture emitters: layers are multiplied and scaled by 2 or 4, with two or three colour layers
+				shader.set_uniform_1i('u_multi_texture', def.multiTexture ? 1 : 0);
+				shader.set_uniform_1f('u_multi_scale', (def.flags & 0x20000000) !== 0 ? 4 : 2);
+				shader.set_uniform_1i('u_multi_colors', (def.flags & 0x40000000) !== 0 ? 3 : 2);
+
 				this._apply_blend(blend);
 				// effects never occlude: only opaque and alpha-keyed emitters write depth
 				ctx.set_depth_write(blend < 2);
@@ -378,6 +385,7 @@ class M2EffectsRendererGL {
 					owner.default_texture.bind(0);
 
 				shader.set_uniform_1i('u_texture_count', 1);
+				shader.set_uniform_1i('u_multi_texture', 0);
 				shader.set_uniform_1i('u_blend_mode', blend);
 
 				this._apply_blend(blend);
