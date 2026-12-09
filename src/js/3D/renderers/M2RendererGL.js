@@ -20,6 +20,7 @@ const GLTexture = require('../gl/GLTexture');
 
 const textureRibbon = require('../../ui/texture-ribbon');
 const { create_bones_ubo } = require('./renderer_utils');
+const M2EffectsRendererGL = require('./M2EffectsRendererGL');
 
 // vertex shader name to ID mapping (matches vertex shader switch cases)
 const VERTEX_SHADER_IDS = {
@@ -395,6 +396,9 @@ class M2RendererGL {
 		// material data
 		this.material_props = new Map();
 		this.shader_map = new Map();
+
+		// particle and ribbon emitters (created in load() when the model has any)
+		this.effects_renderer = null;
 	}
 
 	/**
@@ -435,8 +439,34 @@ class M2RendererGL {
 			}
 		}
 
+		this._create_effects();
+
 		// drop reference to raw data
 		this.data = undefined;
+	}
+
+	/**
+	 * Create the particle/ribbon renderer when the model has emitters.
+	 */
+	_create_effects() {
+		const effects = this.m2.effects;
+		if (!effects || (effects.particles.length === 0 && effects.ribbons.length === 0))
+			return;
+
+		try {
+			this.effects_renderer = new M2EffectsRendererGL(this);
+			log.write('M2 effects (%s): %d particle emitter(s), %d ribbon emitter(s)', this.m2.name, effects.particles.length, effects.ribbons.length);
+		} catch (e) {
+			log.write('Failed to create M2 effects for %s: %s', this.m2.name, e.message);
+			this.effects_renderer = null;
+		}
+	}
+
+	/**
+	 * Effect diagnostics, or null when the model has no emitters.
+	 */
+	getEffectStats() {
+		return this.effects_renderer ? this.effects_renderer.get_stats() : null;
 	}
 
 	_create_default_texture() {
@@ -813,8 +843,11 @@ class M2RendererGL {
 	 * @param {number} delta_time - time in seconds
 	 */
 	updateAnimation(delta_time) {
-		if (this.current_animation === null || !this.bones)
+		if (this.current_animation === null || !this.bones) {
+			// effects keep running on a model that is not playing a sequence
+			this.effects_renderer?.update(delta_time, true);
 			return;
+		}
 
 		const anim_source = this.current_anim_source || this.skelLoader || this.m2;
 		const anim_idx = this.current_anim_index ?? this.current_animation;
@@ -844,6 +877,9 @@ class M2RendererGL {
 		this._update_tex_matrices();
 		this._update_submesh_colors();
 		this._update_tex_weights();
+
+		// effects share the animation clock: they stand still while it is paused
+		this.effects_renderer?.update(delta_time, !this.animation_paused);
 	}
 
 	get_animation_duration() {
@@ -881,6 +917,9 @@ class M2RendererGL {
 		this._update_tex_matrices();
 		this._update_submesh_colors();
 		this._update_tex_weights();
+
+		// rebuild the effects for this timestamp
+		this.effects_renderer?.rebuild();
 	}
 
 	set_animation_paused(paused) {
@@ -1480,8 +1519,17 @@ class M2RendererGL {
 	 * @param {Float32Array} projection_matrix
 	 */
 	render(view_matrix, projection_matrix) {
-		if (!this.shader || this.draw_calls.length === 0)
+		if (!this.shader)
 			return;
+
+		if (this.draw_calls.length > 0)
+			this._render_geometry(view_matrix, projection_matrix);
+
+		// emitters draw after the model so they blend over it
+		this.effects_renderer?.render(view_matrix, projection_matrix);
+	}
+
+	_render_geometry(view_matrix, projection_matrix) {
 
 		const gl = this.gl;
 		const ctx = this.ctx;
@@ -1935,6 +1983,9 @@ class M2RendererGL {
 		this.bonesWatcher?.();
 
 		this._dispose_skin();
+
+		this.effects_renderer?.dispose();
+		this.effects_renderer = null;
 
 		// dispose textures
 		for (const tex of this.textures.values())
