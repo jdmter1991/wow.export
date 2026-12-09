@@ -375,6 +375,9 @@ module.exports = {
 								renderer.setTransformMatrix(attach_transform);
 						}
 
+						// effects of the item follow the item, not the character root
+						renderer.updateAttached?.(deltaTime, is_collection_style);
+
 						renderer.render(this.camera.view_matrix, this.camera.projection_matrix);
 					}
 				}
@@ -402,6 +405,7 @@ module.exports = {
 						if (char_model_matrix)
 							renderer.setTransformMatrix(char_model_matrix);
 
+						renderer.updateAttached?.(deltaTime, true);
 						renderer.render(this.camera.view_matrix, this.camera.projection_matrix);
 					}
 				}
@@ -425,6 +429,7 @@ module.exports = {
 					if (char_model_matrix)
 						renderer.setTransformMatrix(char_model_matrix);
 
+					renderer.updateAttached?.(deltaTime, true);
 					renderer.render(this.camera.view_matrix, this.camera.projection_matrix);
 				}
 			}

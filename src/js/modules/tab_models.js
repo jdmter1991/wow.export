@@ -147,7 +147,14 @@ const preview_model = async (core, file_name) => {
 			core.view.modelViewerSkinsSelection = skin_list.slice(0, 1);
 
 			core.view.modelViewerAnims = modelViewerUtils.extract_animations(active_renderer);
-			core.view.modelViewerAnimSelection = 'none';
+			// Models with emitters start on their first sequence: in game they are
+			// never static, and bone-driven effects (weapon trails, orbiting
+			// lightning) only exist while the bones move.
+			const anims = core.view.modelViewerAnims;
+			if (active_renderer.effects_renderer && anims.length > 1)
+				core.view.modelViewerAnimSelection = anims[1].id;
+			else
+				core.view.modelViewerAnimSelection = 'none';
 		}
 
 		active_path = file_name;

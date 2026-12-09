@@ -882,6 +882,33 @@ class M2RendererGL {
 		this.effects_renderer?.update(delta_time, !this.animation_paused);
 	}
 
+	/**
+	 * Per-frame update for a model that is attached to another one (weapons,
+	 * armor pieces, collections). Keeps its effects and its own idle animation
+	 * running; the caller sets the transform or the shared bone matrices.
+	 * @param {number} delta_time Seconds.
+	 * @param {boolean} [shared_bones=false] True when the bones come from the character.
+	 */
+	updateAttached(delta_time, shared_bones = false) {
+		if (!this.effects_renderer)
+			return;
+
+		if (shared_bones || this.use_external_bones) {
+			this.effects_renderer.update(delta_time, true);
+			return;
+		}
+
+		// items play their first sequence in game; bone-driven ribbons need it
+		if (this.current_animation === null && !this._attached_anim_requested && this.bones) {
+			this._attached_anim_requested = true;
+			const source = this.skelLoader || this.m2;
+			if (source.animations?.length > 0)
+				this.playAnimation(0).catch(() => {});
+		}
+
+		this.updateAnimation(delta_time);
+	}
+
 	get_animation_duration() {
 		if (this.current_animation === null)
 			return 0;

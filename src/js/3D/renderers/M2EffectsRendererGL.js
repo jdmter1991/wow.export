@@ -26,6 +26,8 @@ const M2BLEND_TO_EGX = [
 
 const VERTEX_BYTES = VERTEX_FLOATS * 4;
 
+const IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+
 // longest history rebuilt when the timeline is scrubbed (seconds)
 const MAX_WARMUP = 6;
 
@@ -101,23 +103,63 @@ class M2EffectsRendererGL {
 		this.last_anim = null;
 
 		this._view = { right: [1, 0, 0], up: [0, 1, 0], forward: [0, 0, -1] };
-		this._mv = new Float32Array(16);
-		this._identity_bones = null;
+		this._scene_bones = null;
+		this._used_bones = null;
 	}
 
 	get is_empty() {
 		return this.runtime.is_empty;
 	}
 
+	/**
+	 * Bone matrices in scene space (model matrix * bone), for the bones that
+	 * emitters use. Simulating in scene space lets world-space particles stay
+	 * behind when the model moves, for example a weapon in a swinging hand.
+	 */
 	_bone_matrices() {
 		const owner = this.owner;
-		if (owner.bone_matrices)
-			return owner.bone_matrices;
+		const model = owner.model_matrix;
+		const src = owner.bone_matrices;
 
-		if (this._identity_bones === null)
-			this._identity_bones = new Float32Array(16);
+		if (this._used_bones === null) {
+			const used = new Set();
+			for (const p of this.runtime.particles) {
+				if (p.bone_valid)
+					used.add(p.bone);
+			}
 
-		return this._identity_bones;
+			for (const r of this.runtime.ribbons) {
+				if (r.bone_valid)
+					used.add(r.bone);
+			}
+
+			this._used_bones = Array.from(used);
+		}
+
+		const needed = src ? src.length : 16;
+		if (this._scene_bones === null || this._scene_bones.length !== needed)
+			this._scene_bones = new Float32Array(needed);
+
+		const out = this._scene_bones;
+		if (src) {
+			for (const bone of this._used_bones) {
+				const o = bone * 16;
+				if (o + 16 > src.length)
+					continue;
+
+				for (let c = 0; c < 4; c++) {
+					const b0 = src[o + c * 4], b1 = src[o + c * 4 + 1], b2 = src[o + c * 4 + 2], b3 = src[o + c * 4 + 3];
+					out[o + c * 4] = model[0] * b0 + model[4] * b1 + model[8] * b2 + model[12] * b3;
+					out[o + c * 4 + 1] = model[1] * b0 + model[5] * b1 + model[9] * b2 + model[13] * b3;
+					out[o + c * 4 + 2] = model[2] * b0 + model[6] * b1 + model[10] * b2 + model[14] * b3;
+					out[o + c * 4 + 3] = model[3] * b0 + model[7] * b1 + model[11] * b2 + model[15] * b3;
+				}
+			}
+		}
+
+		this.runtime.clock.root = model;
+		this.runtime.clock.model_scale = Math.hypot(model[0], model[1], model[2]) || 1;
+		return out;
 	}
 
 	_anim_index() {
@@ -193,7 +235,7 @@ class M2EffectsRendererGL {
 
 			owner.animation_time = t;
 			owner._update_bone_matrices();
-			this.runtime.step(anim_index, t * 1000, owner.bone_matrices, target_tick - i);
+			this.runtime.step(anim_index, t * 1000, this._bone_matrices(), target_tick - i);
 		}
 
 		owner.animation_time = target;
@@ -249,16 +291,9 @@ class M2EffectsRendererGL {
 		const ctx = this.ctx;
 		const shader = this.shader;
 		const owner = this.owner;
-		const model = owner.model_matrix;
 
-		// camera axes expressed in model space: rows of the model-view rotation
-		const mv = this._mv;
-		for (let c = 0; c < 4; c++) {
-			for (let r = 0; r < 4; r++) {
-				mv[c * 4 + r] = view_matrix[r] * model[c * 4] + view_matrix[4 + r] * model[c * 4 + 1]
-					+ view_matrix[8 + r] * model[c * 4 + 2] + view_matrix[12 + r] * model[c * 4 + 3];
-			}
-		}
+		// effects are simulated in scene space, so the camera axes are the rows of the view rotation
+		const mv = view_matrix;
 
 		const view = this._view;
 		const set_axis = (out, x, y, z) => {
@@ -273,7 +308,7 @@ class M2EffectsRendererGL {
 		shader.use();
 		shader.set_uniform_mat4('u_view_matrix', false, view_matrix);
 		shader.set_uniform_mat4('u_projection_matrix', false, projection_matrix);
-		shader.set_uniform_mat4('u_model_matrix', false, model);
+		shader.set_uniform_mat4('u_model_matrix', false, IDENTITY_MAT4);
 		shader.set_uniform_1i('u_texture1', 0);
 		shader.set_uniform_1i('u_texture2', 1);
 		shader.set_uniform_1i('u_texture3', 2);

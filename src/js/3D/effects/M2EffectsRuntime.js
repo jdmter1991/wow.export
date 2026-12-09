@@ -288,10 +288,12 @@ class ParticleEmitter {
 		const def = this.def;
 		const data = this.data;
 
-		const m = this.bone_valid && (this.bone + 1) * 16 <= bone_matrices.length ? bone_matrices.subarray(this.bone * 16, this.bone * 16 + 16) : IDENTITY;
+		const m = this.bone_valid && (this.bone + 1) * 16 <= bone_matrices.length ? bone_matrices.subarray(this.bone * 16, this.bone * 16 + 16) : (clock.root ?? IDENTITY);
 		this.matrix = m;
 		// size follows the bone only when asked to, and then by the square root of its scale
-		this.emitter_scale = this.inherit_bone_scale ? Math.sqrt(Math.hypot(m[0], m[1], m[2]) || 1) : 1;
+		const model_scale = clock.model_scale ?? 1;
+		const bone_scale = (Math.hypot(m[0], m[1], m[2]) || 1) / model_scale;
+		this.emitter_scale = model_scale * (this.inherit_bone_scale ? Math.sqrt(bone_scale) : 1);
 
 		// gravity in model space (Y up)
 		let gx = 0, gy = 0, gz = 0;
@@ -704,7 +706,7 @@ class RibbonEmitter {
 		const def = this.def;
 		const data = this.data;
 
-		const m = this.bone_valid && (this.bone + 1) * 16 <= bone_matrices.length ? bone_matrices.subarray(this.bone * 16, this.bone * 16 + 16) : IDENTITY;
+		const m = this.bone_valid && (this.bone + 1) * 16 <= bone_matrices.length ? bone_matrices.subarray(this.bone * 16, this.bone * 16 + 16) : (clock.root ?? IDENTITY);
 
 		this.color = sample_track(def.color, anim_index, time_ms, clock, [1, 1, 1]);
 		this.alpha = sample_track(def.alpha, anim_index, time_ms, clock, 1);
@@ -833,7 +835,8 @@ class M2EffectsRuntime {
 		this.particles = effects.particles.map(def => new ParticleEmitter(def, bone_count, this.max_particles));
 		this.ribbons = effects.ribbons.map(def => new RibbonEmitter(def, bone_count));
 
-		this.clock = { global_ms: 0, global_loops: Array.from(global_loops ?? []) };
+		// root: matrix used for emitters without a valid bone; model_scale: uniform scale inside the matrices
+		this.clock = { global_ms: 0, global_loops: Array.from(global_loops ?? []), root: null, model_scale: 1 };
 		this.tick = 0;
 		this.acc = 0;
 
