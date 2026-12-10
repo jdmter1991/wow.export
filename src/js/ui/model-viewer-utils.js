@@ -444,8 +444,28 @@ const export_model = async (options) => {
 			mark_file_name = ExportHelper.getRelativeExport(ja_root);
 
 			const m2 = new M2Loader(data);
+			// a skin other than the model's first gets its own short tag in the game name ("_red"), so
+			// several colours of one model can be installed side by side
+			let ja_name;
+			{
+				const skins = core.view.modelViewerSkins ?? [];
+				const chosen = core.view.modelViewerSkinsSelection?.[0];
+				if (chosen && skins.length > 1 && skins[0]?.id !== chosen.id) {
+					const flat = (v) => String(v ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+					const base = flat(path.basename(file_name ?? '', '.m2')), skin = flat(chosen.id);
+					let k = 0;
+					while (k < base.length && k < skin.length && base[k] === skin[k])
+						k++;
+
+					const tag = (skin.slice(k) || skin.slice(-6)).slice(0, 8);
+					const room = 22 - tag.length - 1;
+					ja_name = path.basename(file_name ?? 'model', '.m2').toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, room).replace(/_+$/, '') + '_' + tag;
+				}
+			}
+
 			const ja = new JAExporter(m2, { fileDataID: file_data_id, variantTextures: variant_textures, geosetMask: geoset_mask });
 			const ja_result = await ja.export(ja_root, {
+				name: ja_name,
 				fileName: file_name,
 				kind: core.view.config.jaExportKind,
 				scale: core.view.config.jaExportScale
