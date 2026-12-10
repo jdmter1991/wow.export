@@ -467,7 +467,8 @@ class JAExporter {
 				if (st.scroll)
 					out.push('\t\ttcMod scroll ' + st.scroll[0].toFixed(4) + ' ' + st.scroll[1].toFixed(4));
 
-				if (st.blend >= 3 && st.blend !== 5 && st.blend !== 6 && st.alpha === undefined)
+				// (bloom is optional: it swells thin glowing lines into blobs, away from how WoW draws them)
+				if (core.view.config.jaEffectsBloom === true && st.blend >= 3 && st.blend !== 5 && st.blend !== 6 && st.alpha === undefined)
 					out.push('\t\tglow');
 
 				out.push('\t}');

@@ -655,10 +655,13 @@ class ParticleEmitter {
 					kx = (bx * ca - ax * sa) * sy; ky = (by * ca - ay * sa) * sy; kz = (bz * ca - az * sa) * sy;
 				}
 
-				put(px - hx - kx, py - hy - ky, pz - hz - kz, u0, v1, alpha, 0, 1);
-				put(px + hx - kx, py + hy - ky, pz + hz - kz, u1, v1, alpha, 1, 1);
-				put(px + hx + kx, py + hy + ky, pz + hz + kz, u1, v0, alpha, 1, 0);
-				put(px - hx + kx, py - hy + ky, pz - hz + kz, u0, v0, alpha, 0, 0);
+				// the image runs right to left across the quad: checked against Wowhead's viewer, where the
+				// flame of Varian's Blade has its tall wisp on the other side than with u running left to right
+				const ua = u1, ub = u0;
+				put(px - hx - kx, py - hy - ky, pz - hz - kz, ua, v1, alpha, 0, 1);
+				put(px + hx - kx, py + hy - ky, pz + hz - kz, ub, v1, alpha, 1, 1);
+				put(px + hx + kx, py + hy + ky, pz + hz + kz, ub, v0, alpha, 1, 0);
+				put(px - hx + kx, py - hy + ky, pz - hz + kz, ua, v0, alpha, 0, 0);
 				quads++;
 			}
 

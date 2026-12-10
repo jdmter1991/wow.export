@@ -107,13 +107,18 @@ const count_range = (wanted) => {
 	return num(n + 0.5 - (1 - frac) * width) + ' ' + num(n + 0.5 + frac * width);
 };
 
-const sprite_shader = (name, maps, blend, fps, bloom) => {
+const sprite_shader = (name, maps, blend, fps, bloom, mirror = true) => {
 	const glow = bloom ? ['\t\tglow'] : [];
 	const out = [name, '{', '\tcull disable', '\t{'];
 	if (maps.length > 1)
 		out.push('\t\tanimMap ' + num(fps) + ' ' + maps.join(' '));
 	else
 		out.push('\t\tmap ' + maps[0]);
+
+	// WoW draws a particle's image right to left across its quad (checked against Wowhead's viewer);
+	// the game's own sprites run left to right. The NicJK runtime mirrors by itself.
+	if (mirror)
+		out.push('\t\ttcMod scale -1 1');
 
 	switch (blend) {
 		case 0:
@@ -530,7 +535,7 @@ const convert_effects = async (m2, ctx) => {
 			const name = 'gfx/effects/wow/' + ctx.name + '_p' + p.index + 'x';
 			full.exactShaders.push(map ? name : null);
 			if (map)
-				result.shaders.push(sprite_shader(name, [map], p.blendingType, 0, false));
+				result.shaders.push(sprite_shader(name, [map], p.blendingType, 0, false, false));
 		}
 
 		full.format = 'wow.export/effects-ja';
