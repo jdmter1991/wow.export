@@ -508,6 +508,68 @@ class JAExporter {
 		return { maps, fps: frames / (loop / 1000) };
 	}
 
+	/**
+	 * An animated brightness (a texture weight) as small grey images of one loop, for a layer that multiplies
+	 * a stage ("layerModulate", NicJK): { maps, fps, mean } or null when the track does not change.
+	 * Nine levels; frames repeat their files.
+	 */
+	async bake_weight_pulse(track) {
+		const m2 = this.src.m2;
+		const k = track?.timestamps?.findIndex(t => t && t.length > 1) ?? -1;
+		if (k < 0)
+			return null;
+
+		const times = Array.from(track.timestamps[k]), values = track.values[k].map(v => Math.max(0, Math.min(1, v / 32767)));
+		if (Math.max(...values) - Math.min(...values) < 0.05)
+			return null;
+
+		let loop = times[times.length - 1];
+		if (track.globalSeq !== 0xFFFF && m2.globalLoops?.[track.globalSeq] > 0)
+			loop = m2.globalLoops[track.globalSeq];
+		else if (m2.animations?.[k]?.duration > 0)
+			loop = m2.animations[k].duration;
+		if (!(loop > 0))
+			return null;
+
+		const sample = (ms) => {
+			if (ms <= times[0])
+				return values[0];
+			for (let i = 1; i < times.length; i++) {
+				if (ms <= times[i]) {
+					if (track.interpolation === 0)
+						return values[i - 1];
+					const f = (ms - times[i - 1]) / Math.max(1, times[i] - times[i - 1]);
+					return values[i - 1] + (values[i] - values[i - 1]) * f;
+				}
+			}
+			return values[values.length - 1];
+		};
+
+		const frames = Math.max(2, Math.min(32, Math.round(loop / 1000 * 30)));
+		const LEVELS = 9;
+		const level_maps = new Map();
+		const maps = [];
+		let mean = 0;
+		for (let fI = 0; fI < frames; fI++) {
+			const v = sample(loop * fI / frames);
+			mean += v / frames;
+			const level = Math.round(v * (LEVELS - 1));
+			if (!level_maps.has(level)) {
+				const g = Math.round(255 * level / (LEVELS - 1));
+				const out = new Uint8Array(4 * 4 * 4);
+				for (let i = 0; i < out.length; i += 4) {
+					out[i] = g; out[i + 1] = g; out[i + 2] = g; out[i + 3] = 255;
+				}
+
+				level_maps.set(level, await this.write_pixels('weight_' + level, 4, 4, out));
+			}
+
+			maps.push(level_maps.get(level));
+		}
+
+		return { maps, fps: frames / (loop / 1000), mean: Math.max(0.01, mean) };
+	}
+
 	async bake_multiplied_layer(base_id, over_id, rel, mode = { rgb: 1, alpha: 'mul' }, fit = null) {
 		const base = await this.load_pixels(base_id), over = await this.load_pixels(over_id);
 		if (!base || !over)
@@ -804,6 +866,16 @@ class JAExporter {
 				const stage = { map, id: file_data_id, blend, unlit: (material.flags & 0x1) !== 0, scroll, env, tint, opacity: opacity * weight };
 				stages.push(stage);
 
+				// an added layer whose texture weight pulses on its own loop: the original game gets the average,
+				// a renderer with "layerModulate" (the .mtr file) multiplies the stage by the pulse itself
+				if (t === 0 && blend >= 3 && weight_track) {
+					const pulse = await this.bake_weight_pulse(weight_track);
+					if (pulse) {
+						stage.pulse = pulse;
+						this.issue('mesh section ' + section_index + ': its texture weight pulses in WoW (' + (pulse.maps.length / pulse.fps).toFixed(2) + ' s); the .mtr plays it, the .shader uses the average');
+					}
+				}
+
 				// an added layer whose colour alpha is animated (a flicker): the image dimmed by it, as a loop of frames
 				if (t === 0 && blend >= 3 && !scroll && typeof file_data_id === 'number' && color_entry) {
 					const flicker = await this.bake_alpha_flicker(file_data_id, color_entry.alpha);
@@ -889,7 +961,8 @@ class JAExporter {
 				// light added to the scene is not lit itself
 				// one constant colour for layers of light: tint x (fade, for added light) x dimming
 				const added = st.blend >= 3;
-				const fade = added ? (st.opacity ?? 1) : 1;
+				// (with the pulse played as a layer, its average is not in the fade)
+				const fade = added ? Math.min(1, (st.opacity ?? 1) / (native && st.pulse ? st.pulse.mean : 1)) : 1;
 				const dim = st.dim ?? [1, 1, 1];
 				const rgb = (st.tint ?? [1, 1, 1]).map((c, i) => Math.max(0, Math.min(1, c * fade * dim[i])));
 				const plain = rgb.every(c => c > 0.99);
@@ -914,6 +987,12 @@ class JAExporter {
 					out.push('\t\tglow');
 
 				out.push('\t}');
+
+				// the texture weight's pulse multiplies the stage, on its own loop
+				if (native && st.pulse) {
+					const blend_line = { 3: 'GL_ONE GL_ONE', 4: 'GL_SRC_ALPHA GL_ONE', 7: 'GL_ONE GL_ONE_MINUS_SRC_ALPHA' }[st.blend] ?? blend_func[st.blend];
+					out.push('\t{', '\t\tanimMap ' + st.pulse.fps.toFixed(3) + ' ' + st.pulse.maps.join(' '), '\t\tblendFunc ' + blend_line, '\t\trgbGen identity', '\t\tlayerModulate', '\t}');
+				}
 			}
 
 			out.push('}', '');
@@ -1336,6 +1415,61 @@ class JAExporter {
 	}
 
 	/**
+	 * Where a ribbon emitter is through the weapon's loop: { loop, step (ms), samples: [x, y, z, ux, uy, uz][] }
+	 * in game model units, its up axis (WoW +z of its bone) as a direction. One sample when it does not move.
+	 * @param {number[]} position emitter position, WoW axes (yards)
+	 * @param {number} bone
+	 */
+	ribbon_path(position, bone) {
+		const still = () => {
+			const fr = this.emitter_frame(position, bone);
+			return { loop: 0, step: 0, samples: [[...fr.pos, ...fr.axes[2]]] };
+		};
+
+		const clock = this.ribbon_clock;
+		const bones = this.skel?.bones ?? [];
+		if (!clock || this.src !== this.main_src || !(bone >= 0 && bone < bones.length))
+			return still();
+
+		// the chain from the bone up to the root
+		const chain = [];
+		for (let b = bone, guard = 0; b >= 0 && b < bones.length && guard < 256; b = bones[b].parentBone, guard++)
+			chain.unshift(b);
+
+		const to_game = (v) => mul_axes(this.axes, v[0], v[2], -v[1]);
+		const p0 = to_game(position).map(v => v * this.scale);
+		const up0 = to_game([0, 0, 1]);
+		const STEP = 10;
+		const count = Math.max(1, Math.round(clock.total_ms / STEP));
+		const local = new Float32Array(12);
+		const samples = [];
+		this.seq_wrap = clock.seq_ms;
+		for (let i = 0; i < count; i++) {
+			let w = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+			for (const b of chain) {
+				this.bone_local(b, clock.anim, i * STEP, local, 0);
+				const n = new Array(12);
+				for (let r = 0; r < 3; r++) {
+					for (let c = 0; c < 3; c++)
+						n[r * 4 + c] = w[r * 4] * local[c] + w[r * 4 + 1] * local[4 + c] + w[r * 4 + 2] * local[8 + c];
+					n[r * 4 + 3] = w[r * 4] * local[3] + w[r * 4 + 1] * local[7] + w[r * 4 + 2] * local[11] + w[r * 4 + 3];
+				}
+				w = n;
+			}
+
+			const pos = [0, 1, 2].map(r => w[r * 4] * p0[0] + w[r * 4 + 1] * p0[1] + w[r * 4 + 2] * p0[2] + w[r * 4 + 3]);
+			const up = [0, 1, 2].map(r => w[r * 4] * up0[0] + w[r * 4 + 1] * up0[1] + w[r * 4 + 2] * up0[2]);
+			const l = Math.hypot(...up) || 1;
+			pos[2] += this.weapon_shift ?? 0;
+			samples.push([...pos, ...up.map(v => v / l)]);
+		}
+		this.seq_wrap = 0;
+
+		const moves = samples.some(s => Math.abs(s[0] - samples[0][0]) + Math.abs(s[1] - samples[0][1]) + Math.abs(s[2] - samples[0][2]) > 0.01);
+		return moves ? { loop: count * STEP, step: STEP, samples } : { loop: 0, step: 0, samples: [samples[0]] };
+	}
+
+	/**
 	 * Sample the chosen sequences into frames. Returns { frames, numFrames, entries }.
 	 */
 	async build_animations(num_bones) {
@@ -1664,6 +1798,8 @@ class JAExporter {
 				}
 
 				this.seq_wrap = 0;
+				// (ribbon emitters follow their bones through the same loop)
+				this.ribbon_clock = { anim, seq_ms, total_ms: num_frames * FRAME_MS };
 				const gla_name = this.model_dir + '/saber_w';
 				const gla = JA.write_gla({ name: gla_name, bones, frames, numFrames: num_frames });
 				await this.write_file(gla_name + '.gla', gla.data);
@@ -1760,6 +1896,7 @@ class JAExporter {
 			texture_mean: (id) => this.texture_mean(id),
 			export_sprite_texture: (ids, o) => this.export_sprite_texture(ids, o),
 			emitter_frame: (position, bone) => this.emitter_frame(position, bone),
+			ribbon_path: (position, bone) => this.ribbon_path(position, bone),
 			origin: this.kind === 'weapon' ? [0, 0, this.saber.bladeStart] : [0, 0, 0],
 			bolt: this.kind === 'weapon' ? '*blade1' : null,
 			bloom: core.view.config.jaEffectsBloom === true,
@@ -1904,7 +2041,7 @@ class JAExporter {
 		await this.write_file('shaders/wow_' + this.name + '.shader', shader_text);
 
 		// the exact version of layered materials, for NicJK
-		if (this.shaders.some(sh => sh.stages.some(st => st.layer)) || this.fx_shaders_native?.length) {
+		if (this.shaders.some(sh => sh.stages.some(st => st.layer || st.pulse)) || this.fx_shaders_native?.length) {
 			let native_text = this.shader_text(true);
 			if (this.fx_shaders?.length)
 				native_text += '\n' + this.fx_shaders.join('\n');

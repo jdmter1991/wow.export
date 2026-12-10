@@ -625,6 +625,20 @@ const convert_effects = async (m2, ctx) => {
 			}
 		}
 
+		// ribbons: a sprite shader on their texture, and where their emitter goes through the model's loop
+		full.ribbonShaders = [];
+		for (const r of full.ribbons) {
+			const map = tex_paths[r.textures?.[0]];
+			// material blend mode -> the sprite blends (3 and 4: added light, the engine weighs the colour by alpha)
+			const mode = m2.materials?.[r.materials?.[0]]?.blendingMode ?? 4;
+			r.blend = { 0: 2, 1: 1, 2: 2, 3: 4, 4: 4, 5: 5, 6: 6, 7: 7 }[mode] ?? 4;
+			r.path = ctx.ribbon_path ? ctx.ribbon_path(r.position, r.bone) : null;
+			const name = 'gfx/effects/wow/' + ctx.name + '_r' + r.index;
+			full.ribbonShaders.push(map && r.path ? name : null);
+			if (map && r.path)
+				result.shaders.push(sprite_shader(name, [map], r.blend, 0, false, false));
+		}
+
 		// (with live layers nothing is missing from a multi-texture emitter, so its light is not scaled)
 		full.layerGains = full.particles.map(p => (p.layerShaders ? 1 : layer_gains[p.index] ?? 1));
 		full.frames = full.particles.map(p => (ctx.emitter_frame ? ctx.emitter_frame(p.position, p.bone) : null));
@@ -641,8 +655,9 @@ const convert_effects = async (m2, ctx) => {
 	}
 
 	for (const r of data.ribbons) {
-		summary.skipped.push({ ribbon: r.index, reason: 'the game has no ribbon that follows a bone' });
-		ctx.issue('ribbon emitter ' + r.index + ' not converted: the game has no ribbon that follows a bone (needs an engine extension)');
+		const native = result.native?.ribbonShaders?.[result.native.ribbons.findIndex(x => x.index === r.index)];
+		summary.skipped.push({ ribbon: r.index, reason: 'the original game has no ribbon that follows a bone' + (native ? '; the NicJK emitter module draws it' : '') });
+		ctx.issue('ribbon emitter ' + r.index + (native ? ': not in the .efx (the original game has no ribbon that follows a bone); the NicJK emitter module draws it from the .m2fx' : ' not converted: the game has no ribbon that follows a bone (needs an engine extension)'));
 	}
 
 	if (prims.length === 0)
@@ -708,6 +723,43 @@ const m2fx_text = (parts, anim = null) => {
 				out.push('\t\tspin ' + bb.spin.gs + ' ' + bb.spin.interp + ' ' + bb.spin.times.length + ' ' + bb.spin.times.map((t, i) => f(t) + ' ' + f(bb.spin.values[i])).join(' '));
 			out.push('\t}');
 		}
+
+		// ribbons: a strip of edges left behind by their emitter, which follows the model's loop along a sampled path
+		// (game model units and the emitter's up axis, every `step` ms)
+		(part.ribbons ?? []).forEach((r, ri) => {
+			const shader = part.ribbonShaders?.[ri];
+			if (!shader || !r.path)
+				return;
+
+			const first = (t, fallback) => {
+				const k = t?.timestamps?.findIndex(a => a?.length > 0) ?? -1;
+				return k < 0 ? fallback : t.values[k][0];
+			};
+
+			out.push('\tribbon', '\t{');
+			out.push('\t\tshader "' + shader + '"');
+			out.push('\t\tblend ' + r.blend + ' rate ' + f(r.edgesPerSecond) + ' life ' + f(r.edgeLifetime) + ' rows ' + Math.max(1, r.textureRows) + ' cols ' + Math.max(1, r.textureCols));
+			out.push('\t\tcolor ' + [].concat(first(r.tracks.color, [1, 1, 1])).slice(0, 3).map(f).join(' '));
+			for (const key of ['alpha', 'heightAbove', 'heightBelow', 'visibility']) {
+				const t = r.tracks[key];
+				let times = [], values = [];
+				const k = t?.timestamps?.findIndex(a => a?.length > 0) ?? -1;
+				if (k >= 0) {
+					times = t.timestamps[k];
+					values = t.values[k];
+				}
+
+				const n = Math.min(times.length, values.length, 32);
+				const cells = [];
+				for (let i = 0; i < n; i++)
+					cells.push(times[i] + ' ' + f(Number([].concat(values[i])[0])));
+
+				out.push('\t\ttrack ' + key + ' ' + (t?.globalSequence ?? -1) + ' ' + (t?.interpolation ?? 0) + ' ' + n + (n ? ' ' + cells.join(' ') : ''));
+			}
+
+			out.push('\t\tpath ' + f(r.path.loop) + ' ' + f(r.path.step) + ' ' + r.path.samples.length + ' ' + r.path.samples.map(s => s.map(f).join(' ')).join('  '));
+			out.push('\t}');
+		});
 
 		part.particles.forEach((p, pi) => {
 			const shader = part.exactShaders?.[pi];
