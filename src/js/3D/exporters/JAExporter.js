@@ -25,7 +25,7 @@ const BoneMapper = require('../BoneMapper');
 const SKELLoader = require('../loaders/SKELLoader');
 const GeosetMapper = require('../GeosetMapper');
 const JA = require('../writers/JAModelWriter');
-const { convert_effects } = require('./JAEffectsExport');
+const { convert_effects, m2fx_text } = require('./JAEffectsExport');
 
 const FRAME_MS = 50; // Jedi Academy animations run at 20 frames per second
 const MAX_BONES_STOCK = 72;
@@ -1107,7 +1107,7 @@ class JAExporter {
 
 		if (this.native_parts.length > 0) {
 			const m2fx = result.model.replace(/\.(glm|md3)$/, '.m2fx');
-			await this.write_file(m2fx, JSON.stringify({ format: 'wow.export/m2fx', version: 1, model: result.model, parts: this.native_parts }));
+			await this.write_file(m2fx, m2fx_text(this.native_parts));
 			result.nativeEffects = { file: m2fx, parts: this.native_parts.length, emitters: this.native_parts.reduce((n, p) => n + p.particles.length + p.ribbons.length, 0) };
 		}
 

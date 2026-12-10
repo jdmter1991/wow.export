@@ -174,7 +174,7 @@ const convert_effects = async (m2, ctx) => {
 	// model space -> the effect's own axes. A blade tag gives the effect the axes
 	// (model y, -model z, model x); elsewhere the effect uses world axes directly.
 	// (measured in game with markers: the effect's first axis is the tag's x axis, which points back along the blade)
-	const to_fx = (v) => (is_weapon ? [-v[2], v[1], v[0]] : v);
+	const to_fx = (v) => (is_weapon ? [-v[2], -v[1], v[0]] : v);
 	const origin = ctx.origin ?? [0, 0, 0];
 
 	const prims = [];
@@ -523,6 +523,16 @@ const convert_effects = async (m2, ctx) => {
 			t.file = tex_paths[t.index];
 		}
 
+		// a sprite shader on the whole texture per emitter: the engine picks atlas cells itself
+		full.exactShaders = [];
+		for (const p of full.particles) {
+			const map = tex_paths[p.textures[0]];
+			const name = 'gfx/effects/wow/' + ctx.name + '_p' + p.index + 'x';
+			full.exactShaders.push(map ? name : null);
+			if (map)
+				result.shaders.push(sprite_shader(name, [map], p.blendingType, 0, false));
+		}
+
 		full.format = 'wow.export/effects-ja';
 		full.game = {
 			scale,
@@ -558,4 +568,89 @@ const convert_effects = async (m2, ctx) => {
 	return result;
 };
 
-module.exports = { convert_effects, reduce_curve, rest_value };
+/**
+ * The emitter data of a model as the text file the NicJK runtime reads (<model>.m2fx).
+ * Values stay in WoW's own units and axes; the header of each part says how they sit in the game model.
+ * @param {object[]} parts what convert_effects returned as `native`, one per model piece
+ */
+const m2fx_text = (parts) => {
+	const f = (v) => {
+		const s = (Math.round(v * 100000) / 100000).toString();
+		return s === '-0' ? '0' : s;
+	};
+
+	const out = ['m2fx 1', ''];
+	for (const part of parts) {
+		const g = part.game;
+		const a = g.axes;
+		out.push('part', '{');
+		out.push('\tbolt "' + (g.bolt ?? '') + '"');
+		// where the bolt point sits in the game model (game units) and the size of a WoW yard
+		out.push('\torigin ' + (g.origin ?? [0, 0, 0]).map(f).join(' '));
+		out.push('\tscale ' + f(g.scale));
+		// WoW's x, y and z axes as directions in the game model
+		out.push('\taxisx ' + [a[0], a[3], a[6]].map(f).join(' '));
+		out.push('\taxisy ' + [-a[2], -a[5], -a[8]].map(f).join(' '));
+		out.push('\taxisz ' + [a[1], a[4], a[7]].map(f).join(' '));
+		const loops = part.globalSequences ?? [];
+		out.push('\tloops ' + loops.length + (loops.length ? ' ' + loops.join(' ') : ''));
+
+		part.particles.forEach((p, pi) => {
+			const shader = part.exactShaders?.[pi];
+			if (!shader)
+				return;
+
+			out.push('\tparticle', '\t{');
+			out.push('\t\tshader "' + shader + '"');
+			out.push('\t\tflags ' + (p.flags >>> 0) + ' blend ' + p.blendingType + ' emitter ' + p.emitterType + ' headtail ' + p.headOrTail + ' rows ' + Math.max(1, p.textureRows) + ' cols ' + Math.max(1, p.textureCols));
+			out.push('\t\tpos ' + p.position.map(f).join(' '));
+			out.push('\t\tvary ' + [p.lifespanVary, p.emissionRateVary, p.scaleVary[0], p.scaleVary[1]].map(f).join(' '));
+			out.push('\t\tspin ' + [p.baseSpin, p.baseSpinVary, p.spin, p.spinVary].map(f).join(' '));
+			out.push('\t\tmisc ' + [p.drag, p.tailLength, p.colorMult ?? 1, p.alphaMult ?? 1, p.compressedGravity ? 1 : 0, p.zSourceOverride ?? -1].map(f).join(' '));
+
+			const curve = (name, track, width) => {
+				const n = Math.min(track?.times?.length ?? 0, track?.values?.length ?? 0);
+				const cells = [];
+				for (let i = 0; i < n; i++)
+					cells.push(f(track.times[i]) + ' ' + [].concat(track.values[i]).slice(0, width).map(f).join(' '));
+
+				out.push('\t\t' + name + ' ' + n + (n ? ' ' + cells.join(' ') : ''));
+			};
+
+			curve('color', p.colorTrack, 3);
+			curve('alpha', p.alphaTrack, 1);
+			curve('size', p.scaleTrack, 2);
+			curve('headcell', p.headCellTrack, 1);
+			curve('tailcell', p.tailCellTrack, 1);
+
+			for (const key of ['emissionSpeed', 'speedVariation', 'verticalRange', 'horizontalRange', 'gravity', 'lifespan', 'emissionRate', 'emissionAreaLength', 'emissionAreaWidth', 'zSource', 'enabled']) {
+				const t = p.tracks?.[key];
+				let times = [], values = [];
+				if (t?.timestamps) {
+					for (let s = 0; s < t.timestamps.length; s++) {
+						if (t.timestamps[s]?.length > 0) {
+							times = t.timestamps[s];
+							values = t.values[s];
+							break;
+						}
+					}
+				}
+
+				const n = Math.min(times.length, values.length, 32);
+				const cells = [];
+				for (let i = 0; i < n; i++)
+					cells.push(times[i] + ' ' + f(Number(values[i])));
+
+				out.push('\t\ttrack ' + key + ' ' + (t?.globalSequence ?? -1) + ' ' + (t?.interpolation ?? 0) + ' ' + n + (n ? ' ' + cells.join(' ') : ''));
+			}
+
+			out.push('\t}');
+		});
+
+		out.push('}', '');
+	}
+
+	return out.join('\n');
+};
+
+module.exports = { convert_effects, reduce_curve, rest_value, m2fx_text };
