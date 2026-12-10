@@ -150,8 +150,13 @@ const preview_model = async (core, file_name) => {
 			// Models with emitters start on their first sequence: in game they are
 			// never static, and bone-driven effects (weapon trails, orbiting
 			// lightning) only exist while the bones move.
+			// Every model starts on Stand when it has one, as in game: a weapon's moving blade (Taeshalach's
+			// flowing fire: texture and colour tracks, loaded with the sequence) is still without it.
 			const anims = core.view.modelViewerAnims;
-			if (active_renderer.effects_renderer && anims.length > 1)
+			const stand = anims.find(a => a.id === '0.0');
+			if (stand)
+				core.view.modelViewerAnimSelection = stand.id;
+			else if (active_renderer.effects_renderer && anims.length > 1)
 				core.view.modelViewerAnimSelection = anims[1].id;
 			else
 				core.view.modelViewerAnimSelection = 'none';
