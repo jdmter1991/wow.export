@@ -72,6 +72,8 @@
 	"jaExportKind": "auto",
 	"jaExportScale": 30,
 	"jaMapCompiler": "",
+	"jaEffectsBloom": false,
+	"jaCharacterName": "",
 	"jaMapLight": true,
 	"jaMapSolidDoodads": false,
 	"modelViewerShowTextures": true,

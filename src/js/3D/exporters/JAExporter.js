@@ -1020,12 +1020,22 @@ class JAExporter {
 			export_texture: (id) => this.export_texture(id),
 			export_texture_cells: (id, rows, cols) => this.export_texture_cells(id, rows, cols),
 			origin: this.kind === 'weapon' ? [0, 0, this.saber.bladeStart] : [0, 0, 0],
+			bolt: this.kind === 'weapon' ? '*blade1' : null,
+			bloom: core.view.config.jaEffectsBloom === true,
 			issue: (t) => this.issue(t)
 		});
 
 		const effects = await fx;
 		for (const f of effects.files)
 			await this.write_file(f.path, f.data);
+
+		// both versions are exported: the .efx for the original game, and next to the model
+		// the full WoW emitter data (.m2fx) for an engine that plays it exactly
+		const native_parts = [];
+		if (effects.native)
+			native_parts.push(effects.native);
+
+		this.native_parts = native_parts;
 
 		for (const sh of effects.shaders)
 			this.fx_shaders = (this.fx_shaders ?? []).concat(sh);
@@ -1047,8 +1057,17 @@ class JAExporter {
 				export_texture: (id) => this.export_texture(id),
 				export_texture_cells: (id, rows, cols) => this.export_texture_cells(id, rows, cols),
 				origin: off.map(v => -v),
+				bolt: attachment ? '*att_' + eq.attachmentId : null,
+				bloom: core.view.config.jaEffectsBloom === true,
 				issue: (t) => this.issue(eq.name + ': ' + t)
 			});
+
+			if (eq_fx.native) {
+				eq_fx.native.game.piece = eq.name;
+				eq_fx.native.game.bone = attachment ? attachment.bone + 1 : null;
+				eq_fx.native.game.offset = off;
+				this.native_parts.push(eq_fx.native);
+			}
 
 			this.src = main_src;
 			for (const f of eq_fx.files)
@@ -1084,6 +1103,12 @@ class JAExporter {
 
 			sab.push('}', '');
 			await this.write_file('ext_data/sabers/' + s.name + '.sab', sab.join('\n'));
+		}
+
+		if (this.native_parts.length > 0) {
+			const m2fx = result.model.replace(/\.(glm|md3)$/, '.m2fx');
+			await this.write_file(m2fx, JSON.stringify({ format: 'wow.export/m2fx', version: 1, model: result.model, parts: this.native_parts }));
+			result.nativeEffects = { file: m2fx, parts: this.native_parts.length, emitters: this.native_parts.reduce((n, p) => n + p.particles.length + p.ribbons.length, 0) };
 		}
 
 		let shader_text = this.shader_text();

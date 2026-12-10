@@ -20,7 +20,9 @@ const { build_effects_export } = require('./M2EffectsExport');
 const MAX_PRIMITIVES = 24; // per effect file
 const FRAME_INTERVAL_MS = 16; // a saber's blade effect is played once per rendered frame
 const LOOP_INTERVAL_MS = 50; // for effects played by a looping runner (fx_runner, map effects)
-const COLOR_SCALE = 0.5;
+// The game draws effect colours brighter than their value. Measured in game against the model
+// viewer with the orb of Varian's sword (same core and inner ring colour at 0.7, no bloom).
+const COLOR_SCALE = 0.7;
 const STEADY_LIFE_MS = 50; // life of the sprites that redraw a bone-following emitter
 
 const num = (v) => {
@@ -105,7 +107,8 @@ const count_range = (wanted) => {
 	return num(n + 0.5 - (1 - frac) * width) + ' ' + num(n + 0.5 + frac * width);
 };
 
-const sprite_shader = (name, maps, blend, fps) => {
+const sprite_shader = (name, maps, blend, fps, bloom) => {
+	const glow = bloom ? ['\t\tglow'] : [];
 	const out = [name, '{', '\tcull disable', '\t{'];
 	if (maps.length > 1)
 		out.push('\t\tanimMap ' + num(fps) + ' ' + maps.join(' '));
@@ -119,7 +122,7 @@ const sprite_shader = (name, maps, blend, fps) => {
 			out.push('\t\tblendFunc GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA', '\t\trgbGen vertex', '\t\talphaGen vertex');
 			break;
 		case 3:
-			out.push('\t\tblendFunc GL_ONE GL_ONE', '\t\trgbGen vertex', '\t\tglow');
+			out.push('\t\tblendFunc GL_ONE GL_ONE', '\t\trgbGen vertex', ...glow);
 			break;
 		case 5:
 			out.push('\t\tblendFunc GL_DST_COLOR GL_ZERO', '\t\trgbGen vertex');
@@ -133,8 +136,8 @@ const sprite_shader = (name, maps, blend, fps) => {
 		default:
 			// the game multiplies a particle's colour by its alpha itself and leaves the vertex alpha empty,
 			// so additive sprites must not use the source alpha
-			// glow: the game's bloom picks the sprite up, so it shines like WoW's additive particles
-			out.push('\t\tblendFunc GL_ONE GL_ONE', '\t\trgbGen vertex', '\t\tglow');
+			// (bloom is optional: it brightens and whitens the sprite, away from WoW's colours)
+			out.push('\t\tblendFunc GL_ONE GL_ONE', '\t\trgbGen vertex', ...glow);
 	}
 
 	out.push('\t}', '}', '');
@@ -240,12 +243,12 @@ const convert_effects = async (m2, ctx) => {
 		const shader_base = 'gfx/effects/wow/' + ctx.name + '_p' + p.index;
 		if (cells === 1) {
 			shader_names.push(shader_base);
-			result.shaders.push(sprite_shader(shader_base, maps, p.blendingType, 0));
+			result.shaders.push(sprite_shader(shader_base, maps, p.blendingType, 0, ctx.bloom));
 		} else if (random_cell) {
 			// a random cell per particle: one shader per cell, the effect picks one at random
 			maps.slice(0, 16).forEach((m, i) => {
 				shader_names.push(shader_base + '_' + i);
-				result.shaders.push(sprite_shader(shader_base + '_' + i, [m], p.blendingType, 0));
+				result.shaders.push(sprite_shader(shader_base + '_' + i, [m], p.blendingType, 0, ctx.bloom));
 			});
 		} else {
 			const first = cell_values[0], last = cell_values[cell_values.length - 1];
@@ -257,7 +260,7 @@ const convert_effects = async (m2, ctx) => {
 			}
 
 			shader_names.push(shader_base);
-			result.shaders.push(sprite_shader(shader_base, frames, p.blendingType, frames.length / life));
+			result.shaders.push(sprite_shader(shader_base, frames, p.blendingType, frames.length / life, ctx.bloom));
 			if (frames.length > 1)
 				notes.push('flipbook runs on the shader clock, not per particle');
 		}
@@ -509,6 +512,29 @@ const convert_effects = async (m2, ctx) => {
 		summary.notes.push({ emitter: p.index, bone: p.bone, ratePerSecond: rate, lifeSeconds: life, liveParticles: Math.round(rate * life), notes });
 	}
 
+	// The complete emitter data, for an engine that simulates WoW emitters itself (NicJK).
+	// The original game ignores this file and plays the .efx above.
+	{
+		const full = build_effects_export(m2, {});
+		const tex_paths = {};
+		for (const t of full.textures) {
+			const id = ctx.resolve_texture(t.index);
+			tex_paths[t.index] = id ? await ctx.export_texture(id) : null;
+			t.file = tex_paths[t.index];
+		}
+
+		full.format = 'wow.export/effects-ja';
+		full.game = {
+			scale,
+			axes, // rows: the loader's (x, z, -y) space -> game model space
+			origin, // game units, subtracted from emitter positions for the vanilla effect
+			bolt: ctx.bolt ?? null,
+			kind: ctx.kind,
+			vanillaEffect: null
+		};
+		result.native = full;
+	}
+
 	for (const r of data.ribbons) {
 		summary.skipped.push({ ribbon: r.index, reason: 'the game has no ribbon that follows a bone' });
 		ctx.issue('ribbon emitter ' + r.index + ' not converted: the game has no ribbon that follows a bone (needs an engine extension)');
@@ -524,6 +550,8 @@ const convert_effects = async (m2, ctx) => {
 
 	result.files.push({ path: 'effects/' + effect_name + '.efx', data: text });
 	summary.effect = effect_name;
+	if (result.native)
+		result.native.game.vanillaEffect = effect_name;
 	if (is_weapon)
 		result.bladeEffect = effect_name;
 
