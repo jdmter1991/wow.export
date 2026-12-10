@@ -626,13 +626,17 @@ const convert_effects = async (m2, ctx) => {
  * Values stay in WoW's own units and axes; the header of each part says how they sit in the game model.
  * @param {object[]} parts what convert_effects returned as `native`, one per model piece
  */
-const m2fx_text = (parts) => {
+const m2fx_text = (parts, anim = null) => {
 	const f = (v) => {
 		const s = (Math.round(v * 100000) / 100000).toString();
 		return s === '-0' ? '0' : s;
 	};
 
 	const out = ['m2fx 1', ''];
+	// the model's own looped animation: frames and frames per second
+	if (anim)
+		out.push('anim ' + anim.frames + ' ' + anim.fps, '');
+
 	for (const part of parts) {
 		const g = part.game;
 		const a = g.axes;

@@ -23,6 +23,7 @@ const BLPFile = require('../../casc/blp');
 const PNGWriter = require('../../png-writer');
 const BoneMapper = require('../BoneMapper');
 const SKELLoader = require('../loaders/SKELLoader');
+const ShaderMapper = require('../ShaderMapper');
 const GeosetMapper = require('../GeosetMapper');
 const JA = require('../writers/JAModelWriter');
 const { convert_effects, m2fx_text } = require('./JAEffectsExport');
@@ -100,7 +101,7 @@ const find_key = (times, t) => {
  * Sample one M2 track of a bone.
  * @returns {number[]|null} the value, or null when the track has no keys for the sequence
  */
-const sample_track = (track, anim_index, time_ms, global_loops, is_quat) => {
+const sample_track = (track, anim_index, time_ms, global_loops, is_quat, seq_duration = 0) => {
 	if (!track?.timestamps)
 		return null;
 
@@ -110,6 +111,8 @@ const sample_track = (track, anim_index, time_ms, global_loops, is_quat) => {
 		index = 0;
 		const loop = global_loops[track.globalSeq];
 		t = loop > 0 ? time_ms % loop : 0;
+	} else if (seq_duration > 0) {
+		t = time_ms % seq_duration;
 	}
 
 	const times = track.timestamps[index];
@@ -390,16 +393,17 @@ class JAExporter {
 	 * @param {number[]} rel scroll of the second texture relative to the layer, uv per second
 	 * @returns {{ maps: string[], fps: number }|null}
 	 */
-	async bake_multiplied_layer(base_id, over_id, rel) {
+	async bake_multiplied_layer(base_id, over_id, rel, mode = { rgb: 1, alpha: 'mul' }) {
 		const base = await this.load_pixels(base_id), over = await this.load_pixels(over_id);
 		if (!base || !over)
 			return null;
 
 		const speed = Math.max(Math.abs(rel[0]), Math.abs(rel[1]));
 		const moving = speed > 1e-4;
-		const frames = moving ? 8 : 1;
 		// one full pass of the faster axis, kept between half a second and twenty seconds
 		const period = moving ? Math.max(0.5, Math.min(20, 1 / speed)) : 1;
+		// about twelve frames a second, within what an animated shader stage holds
+		const frames = moving ? Math.max(8, Math.min(32, Math.ceil(period * 12))) : 1;
 
 		// at most 256 pixels a side: eight frames of every layer add up
 		const step = Math.max(1, Math.ceil(Math.max(base.w, base.h) / 256));
@@ -416,10 +420,12 @@ class JAExporter {
 					if (v < 0) v += 1;
 					const oo = (Math.min(over.h - 1, Math.floor(v * over.h)) * over.w + Math.min(over.w - 1, Math.floor(u * over.w))) * 4;
 					const o = (y * w + x) * 4;
-					out[o] = base.px[bo] * over.px[oo] / 255;
-					out[o + 1] = base.px[bo + 1] * over.px[oo + 1] / 255;
-					out[o + 2] = base.px[bo + 2] * over.px[oo + 2] / 255;
-					out[o + 3] = base.px[bo + 3] * over.px[oo + 3] / 255;
+					const k = mode.rgb / 255;
+					out[o] = Math.min(255, base.px[bo] * over.px[oo] * k);
+					out[o + 1] = Math.min(255, base.px[bo + 1] * over.px[oo + 1] * k);
+					out[o + 2] = Math.min(255, base.px[bo + 2] * over.px[oo + 2] * k);
+					const a1 = base.px[bo + 3], a2 = over.px[oo + 3];
+					out[o + 3] = Math.min(255, mode.alpha === 'mul2' ? a1 * a2 * 2 / 255 : mode.alpha === 'mul' ? a1 * a2 / 255 : mode.alpha === 'base' ? a1 : mode.alpha === 'over2' ? a2 * 2 : mode.alpha === 'over' ? a2 : 255);
 				}
 			}
 
@@ -612,7 +618,15 @@ class JAExporter {
 					// so the layer is dimmed by the texture's average brightness instead.
 					const last = stages[stages.length - 1];
 					const rel = scroll ? [scroll[0] - (last?.scroll?.[0] ?? 0), scroll[1] - (last?.scroll?.[1] ?? 0)] : [-(last?.scroll?.[0] ?? 0), -(last?.scroll?.[1] ?? 0)];
-					const baked = last && last.blend >= 3 && typeof last.id === 'number' && !last.frames ? await this.bake_multiplied_layer(last.id, file_data_id, rel) : null;
+					// how the model viewer's pixel shader of this draw combines the two textures
+					const ps = ShaderMapper.getPixelShader(count, unit.shaderID);
+					const modes = {
+						Combiners_Mod_Mod2x: { rgb: 2, alpha: 'mul2' }, Combiners_Mod_Mod: { rgb: 1, alpha: 'mul' }, Combiners_Mod_Mod2xNA: { rgb: 2, alpha: 'base' },
+						Combiners_Opaque_Mod2x: { rgb: 2, alpha: 'over2' }, Combiners_Opaque_Mod: { rgb: 1, alpha: 'over' }, Combiners_Opaque_Mod2xNA: { rgb: 2, alpha: 'one' },
+						Combiners_Opaque_Opaque: { rgb: 1, alpha: 'one' }
+					};
+					const mode = modes[ps];
+					const baked = mode && last && last.blend >= 2 && typeof last.id === 'number' && !last.frames ? await this.bake_multiplied_layer(last.id, file_data_id, rel, mode) : null;
 					if (baked) {
 						// the product of the two textures, as a loop of frames
 						last.frames = baked.maps;
@@ -927,9 +941,10 @@ class JAExporter {
 		const b = this.skel.bones[bone_index];
 		const a = (source ?? this.skel).bones[bone_index] ?? b; // where the keys are
 		const gl = (source ?? this.skel).globalLoops ?? this.m2.globalLoops ?? [];
-		const t = sample_track(a.translation, anim_index, time_ms, gl, false);
-		const q = sample_track(a.rotation, anim_index, time_ms, gl, true);
-		const s = sample_track(a.scale, anim_index, time_ms, gl, false);
+		const wrap = this.seq_wrap ?? 0;
+		const t = sample_track(a.translation, anim_index, time_ms, gl, false, wrap);
+		const q = sample_track(a.rotation, anim_index, time_ms, gl, true, wrap);
+		const s = sample_track(a.scale, anim_index, time_ms, gl, false, wrap);
 
 		if (s && (Math.abs(s[0] - 1) > 0.02 || Math.abs(s[1] - 1) > 0.02 || Math.abs(s[2] - 1) > 0.02))
 			this.scaled_bones.add(bone_index);
@@ -1194,11 +1209,16 @@ class JAExporter {
 			: this.kind === 'skeletal' ? 'models/players/wow_' + this.name
 				: 'models/map_objects/wow/' + this.name;
 
+		// a weapon whose bones move keeps its skeleton and a looped animation (an engine has to play it;
+		// the original game shows its first frame)
+		this.weapon_skeletal = this.kind === 'weapon' && skel.bones.length + 1 <= MAX_BONES_STOCK
+			&& skel.bones.some(b => b.translation?.timestamps?.some(t => t?.length > 1) || b.rotation?.timestamps?.some(t => t?.length > 1));
+
 		// bone index stored per vertex: skeletal models gain a root bone in front
-		this.bone_offset = this.kind === 'skeletal' ? 1 : 0;
+		this.bone_offset = this.kind === 'skeletal' || this.weapon_skeletal ? 1 : 0;
 
 		this.main_src = this.src;
-		this.pose = this.kind === 'weapon' ? this.build_pose() : null;
+		this.pose = this.kind === 'weapon' && !this.weapon_skeletal ? this.build_pose() : null;
 		if (this.pose)
 			this.issue('the weapon is written in the pose of its first animation frame (a hilt is rigid; its animation is not played)');
 
@@ -1278,7 +1298,7 @@ class JAExporter {
 			const surfaces = [];
 			let min_z = Infinity, max_z = -Infinity;
 			for (const m of meshes) {
-				const parts = JA.split_mesh({ ...m.mesh, boneIndices: undefined, boneWeights: undefined });
+				const parts = this.weapon_skeletal ? JA.split_mesh(m.mesh) : JA.split_mesh({ ...m.mesh, boneIndices: undefined, boneWeights: undefined });
 				parts.forEach((p, i) => surfaces.push({ ...p, name: 'w_' + (parts.length > 1 ? m.name.slice(0, 52) + '_' + i : m.name), shader: m.shader, bone: 0 }));
 				for (let i = 2; i < m.mesh.positions.length; i += 3) {
 					min_z = Math.min(min_z, m.mesh.positions[i]);
@@ -1291,11 +1311,41 @@ class JAExporter {
 			const blade_length = Math.max(1, max_z - blade_start);
 			surfaces.push({ ...JA.bolt_triangle([0, 0, blade_start], [0, 0, -1], [0, 1, 0]), name: '*blade1', bone: 0 });
 
-			if (skel.bones.some(b => b.translation?.timestamps?.some(t => t?.length > 1) || b.rotation?.timestamps?.some(t => t?.length > 1)))
-				this.issue('the weapon has bone animation; a saber hilt is rigid, so moving parts keep the rest pose');
-
 			const model_path = this.model_dir + '/saber_w.glm';
-			await this.write_file(model_path, JA.write_glm({ name: model_path, animName: '*default', numBones: 1, surfaces }));
+			if (this.weapon_skeletal) {
+				// its own skeleton with one loop: the first animation, long enough for the model's global loops
+				const bones = this.build_bones();
+				const anims = skel.animations ?? [];
+				let anim = anims.findIndex(a => a.id === 0 && a.variationIndex === 0);
+				if (anim === -1)
+					anim = 0;
+
+				const seq_ms = Math.max(50, anims[anim]?.duration ?? 1000);
+				const loops = Array.from(skel.globalLoops ?? m2.globalLoops ?? []).filter(l => l > 0);
+				const total_ms = Math.min(8000, Math.max(seq_ms, ...loops));
+				const num_frames = Math.max(2, Math.round(total_ms / FRAME_MS));
+				const frames = new Float32Array(num_frames * bones.length * 12);
+				this.seq_wrap = seq_ms;
+				for (let f = 0; f < num_frames; f++) {
+					const at = f * bones.length * 12;
+					frames.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], at);
+					for (let b = 0; b < skel.bones.length; b++)
+						this.bone_local(b, anim, f * FRAME_MS, frames, at + (b + 1) * 12);
+				}
+
+				this.seq_wrap = 0;
+				const gla_name = this.model_dir + '/saber_w';
+				const gla = JA.write_gla({ name: gla_name, bones, frames, numFrames: num_frames });
+				await this.write_file(gla_name + '.gla', gla.data);
+				await this.write_file(model_path, JA.write_glm({ name: model_path, animName: gla_name, numBones: bones.length, surfaces }));
+				result.weaponAnimation = { frames: num_frames, fps: Math.round(1000 / FRAME_MS), seconds: num_frames * FRAME_MS / 1000 };
+				this.weapon_anim = result.weaponAnimation;
+				this.issue('the weapon keeps its skeleton and a ' + (num_frames * FRAME_MS / 1000).toFixed(1) + ' s loop of its first animation; the NicJK emitter module plays it, the original game shows its first frame');
+				if (gla.clipped > 0)
+					this.issue(gla.clipped + ' bone translations were outside the 512 unit range of the skeleton format and were clipped');
+			} else {
+				await this.write_file(model_path, JA.write_glm({ name: model_path, animName: '*default', numBones: 1, surfaces }));
+			}
 
 			const sab_name = 'wow_' + this.name;
 			result.model = model_path;
@@ -1472,9 +1522,9 @@ class JAExporter {
 			await this.write_file('ext_data/sabers/' + s.name + '.sab', sab.join('\n'));
 		}
 
-		if (this.native_parts.length > 0) {
+		if (this.native_parts.length > 0 || this.weapon_anim) {
 			const m2fx = result.model.replace(/\.(glm|md3)$/, '.m2fx');
-			await this.write_file(m2fx, m2fx_text(this.native_parts));
+			await this.write_file(m2fx, m2fx_text(this.native_parts, this.weapon_anim));
 			result.nativeEffects = { file: m2fx, parts: this.native_parts.length, emitters: this.native_parts.reduce((n, p) => n + p.particles.length + p.ribbons.length, 0) };
 		}
 
