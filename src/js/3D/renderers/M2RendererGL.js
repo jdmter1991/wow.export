@@ -1162,15 +1162,17 @@ class M2RendererGL {
 			const wx = base[0] * px + base[4] * py + base[8] * pz + base[12];
 			const wy = base[1] * px + base[5] * py + base[9] * pz + base[13];
 			const wz = base[2] * px + base[6] * py + base[10] * pz + base[14];
-			const sx = Math.hypot(base[0], base[1], base[2]);
-			const sy = Math.hypot(base[4], base[5], base[6]);
-			const sz = Math.hypot(base[8], base[9], base[10]);
+			// model space here is WoW's with Y up: local X faces the camera, local Y is screen up, local Z is
+			// screen left. The bone's own animated rotation and scale stay on top of that (a quad that spins in
+			// the plane of the screen keeps spinning): out = camera basis * the bone's 3x3.
+			const C = [back[0], back[1], back[2], up[0], up[1], up[2], -right[0], -right[1], -right[2]];
+			for (let col = 0; col < 3; col++) {
+				const b0 = base[col * 4], b1 = base[col * 4 + 1], b2 = base[col * 4 + 2];
+				for (let row = 0; row < 3; row++)
+					out[col * 4 + row] = C[row] * b0 + C[3 + row] * b1 + C[6 + row] * b2;
 
-			// model space here is WoW's with Y up: local X faces the camera,
-			// local Y is screen up, local Z is screen left
-			out[0] = back[0] * sx; out[1] = back[1] * sx; out[2] = back[2] * sx; out[3] = 0;
-			out[4] = up[0] * sy; out[5] = up[1] * sy; out[6] = up[2] * sy; out[7] = 0;
-			out[8] = -right[0] * sz; out[9] = -right[1] * sz; out[10] = -right[2] * sz; out[11] = 0;
+				out[col * 4 + 3] = 0;
+			}
 
 			// keep the pivot in place: translation = world pivot - R * pivot
 			out[12] = wx - (out[0] * px + out[4] * py + out[8] * pz);

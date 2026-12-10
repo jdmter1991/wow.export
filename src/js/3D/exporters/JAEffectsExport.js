@@ -703,6 +703,9 @@ const m2fx_text = (parts, anim = null) => {
 			out.push('\t\ttris ' + (bb.indices.length / 3) + ' ' + bb.indices.join(' '));
 			if (bb.scale)
 				out.push('\t\tscale ' + bb.scale.gs + ' ' + bb.scale.interp + ' ' + bb.scale.times.length + ' ' + bb.scale.times.map((t, i) => f(t) + ' ' + f(bb.scale.values[i])).join(' '));
+			// spin in the plane of the screen, degrees
+			if (bb.spin)
+				out.push('\t\tspin ' + bb.spin.gs + ' ' + bb.spin.interp + ' ' + bb.spin.times.length + ' ' + bb.spin.times.map((t, i) => f(t) + ' ' + f(bb.spin.values[i])).join(' '));
 			out.push('\t}');
 		}
 

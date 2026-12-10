@@ -444,6 +444,70 @@ class JAExporter {
 		return { m: [x[0], x[1], y[0], y[1]], t: [x[2], y[2]], error };
 	}
 
+	/**
+	 * An image dimmed by an animated alpha track, as frames of one loop: { maps, fps } or null when the track
+	 * does not change. Five brightness levels; frames repeat their files.
+	 */
+	async bake_alpha_flicker(file_data_id, track) {
+		const m2 = this.src.m2;
+		const k = track?.timestamps?.findIndex(t => t && t.length > 1) ?? -1;
+		if (k < 0)
+			return null;
+
+		const times = track.timestamps[k], values = track.values[k].map(v => Math.max(0, Math.min(1, v / 32767)));
+		if (Math.max(...values) - Math.min(...values) < 0.05)
+			return null;
+
+		let loop = times[times.length - 1];
+		if (track.globalSeq !== 0xFFFF && m2.globalLoops?.[track.globalSeq] > 0)
+			loop = m2.globalLoops[track.globalSeq];
+		else if (m2.animations?.[k]?.duration > 0)
+			loop = m2.animations[k].duration;
+		if (!(loop > 0))
+			return null;
+
+		const sample = (ms) => {
+			if (ms <= times[0])
+				return values[0];
+			for (let i = 1; i < times.length; i++) {
+				if (ms <= times[i]) {
+					if (track.interpolation === 0)
+						return values[i - 1];
+					const f = (ms - times[i - 1]) / Math.max(1, times[i] - times[i - 1]);
+					return values[i - 1] + (values[i] - values[i - 1]) * f;
+				}
+			}
+			return values[values.length - 1];
+		};
+
+		const base = await this.load_pixels(file_data_id);
+		if (!base)
+			return null;
+
+		// up to 32 frames (an animated stage holds 32), about 30 a second
+		const frames = Math.max(2, Math.min(32, Math.round(loop / 1000 * 30)));
+		const LEVELS = 5;
+		const level_maps = new Map();
+		const maps = [];
+		for (let fI = 0; fI < frames; fI++) {
+			const level = Math.round(sample(loop * fI / frames) * (LEVELS - 1));
+			if (!level_maps.has(level)) {
+				const out = new Uint8Array(base.px.length);
+				const g = level / (LEVELS - 1);
+				for (let i = 0; i < base.px.length; i += 4) {
+					out[i] = base.px[i] * g; out[i + 1] = base.px[i + 1] * g; out[i + 2] = base.px[i + 2] * g; out[i + 3] = base.px[i + 3];
+				}
+
+				const file_name = listfile.getByID(file_data_id);
+				level_maps.set(level, await this.write_pixels((file_name ? path.basename(file_name, '.blp') : 'tex_' + file_data_id).slice(0, 14) + '_a' + level, base.w, base.h, out));
+			}
+
+			maps.push(level_maps.get(level));
+		}
+
+		return { maps, fps: frames / (loop / 1000) };
+	}
+
 	async bake_multiplied_layer(base_id, over_id, rel, mode = { rgb: 1, alpha: 'mul' }, fit = null) {
 		const base = await this.load_pixels(base_id), over = await this.load_pixels(over_id);
 		if (!base || !over)
@@ -737,7 +801,19 @@ class JAExporter {
 				const weight_track = weight_index !== undefined && weight_index !== 0xFFFF ? m2.textureWeights?.[weight_index] : undefined;
 				const weight = weight_track ? Math.max(0, Math.min(1, track_mean(weight_track, 32767) / 32767)) : 1;
 
-				stages.push({ map, id: file_data_id, blend, unlit: (material.flags & 0x1) !== 0, scroll, env, tint, opacity: opacity * weight });
+				const stage = { map, id: file_data_id, blend, unlit: (material.flags & 0x1) !== 0, scroll, env, tint, opacity: opacity * weight };
+				stages.push(stage);
+
+				// an added layer whose colour alpha is animated (a flicker): the image dimmed by it, as a loop of frames
+				if (t === 0 && blend >= 3 && !scroll && typeof file_data_id === 'number' && color_entry) {
+					const flicker = await this.bake_alpha_flicker(file_data_id, color_entry.alpha);
+					if (flicker) {
+						stage.frames = flicker.maps;
+						stage.fps = flicker.fps;
+						stage.opacity = weight;
+						this.issue('mesh section ' + section_index + ': its alpha flickers in WoW; baked as a loop of ' + flicker.maps.length + ' frames (' + (flicker.maps.length / flicker.fps).toFixed(2) + ' s)');
+					}
+				}
 			}
 		}
 
@@ -1161,39 +1237,78 @@ class JAExporter {
 		if (n === 0 || !mesh.boneIndices)
 			return null;
 
-		const bone = mesh.boneIndices[0] - this.bone_offset;
+		// every vertex on one billboard bone (each quad of the section may have its own)
+		const bone_of = new Int32Array(n);
 		for (let i = 0; i < n; i++) {
+			let best = -1, best_w = 0;
 			for (let k = 0; k < 4; k++) {
 				const w = mesh.boneWeights[i * 4 + k];
-				if (w > 0.001 && mesh.boneIndices[i * 4 + k] - this.bone_offset !== bone && (m2.bones[mesh.boneIndices[i * 4 + k] - this.bone_offset]?.flags & 0x8) === 0)
-					return null;
+				if (w > best_w) {
+					best_w = w;
+					best = mesh.boneIndices[i * 4 + k] - this.bone_offset;
+				}
 			}
+
+			if (best < 0 || best_w < 0.99 || (m2.bones[best]?.flags & 0x8) === 0)
+				return null;
+
+			bone_of[i] = best;
 		}
 
-		const b = m2.bones[bone];
-		if (!b || (b.flags & 0x8) === 0)
-			return null;
-
-		// the pivot in game units, and the corners back in the loader's space around it
 		const axes = this.axes, scale = this.scale;
-		const c = mul_axes(axes, b.pivot[0], b.pivot[1], b.pivot[2]).map(v => v * scale);
-		c[2] += this.weapon_shift ?? 0;
 		const inv = (g) => [axes[0] * g[0] + axes[3] * g[1] + axes[6] * g[2], axes[1] * g[0] + axes[4] * g[1] + axes[7] * g[2], axes[2] * g[0] + axes[5] * g[1] + axes[8] * g[2]];
-		const verts = [];
-		for (let i = 0; i < n; i++) {
-			const d = inv([mesh.positions[i * 3] - c[0], mesh.positions[i * 3 + 1] - c[1], mesh.positions[i * 3 + 2] + (this.weapon_shift ?? 0) - c[2]]);
-			// WoW: the bone's local y is screen up, its local z screen left (in the loader's space)
-			verts.push([d[2], d[1], mesh.uvs[i * 2], mesh.uvs[i * 2 + 1]]);
+		const first_track = (t) => {
+			const k = t?.timestamps?.findIndex(a => a && a.length > 0) ?? -1;
+			return k < 0 ? null : { gs: t.globalSeq === 0xFFFF ? -1 : t.globalSeq, interp: t.interpolation ?? 1, times: Array.from(t.timestamps[k]), values: t.values[k] };
+		};
+
+		const out = [];
+		for (const bone of [...new Set(bone_of)]) {
+			const b = m2.bones[bone];
+			// the pivot in game units, and the corners back in the loader's space around it
+			const c = mul_axes(axes, b.pivot[0], b.pivot[1], b.pivot[2]).map(v => v * scale);
+			c[2] += this.weapon_shift ?? 0;
+			const remap = new Map(), verts = [];
+			for (let i = 0; i < n; i++) {
+				if (bone_of[i] !== bone)
+					continue;
+
+				const d = inv([mesh.positions[i * 3] - c[0], mesh.positions[i * 3 + 1] - c[1], mesh.positions[i * 3 + 2] + (this.weapon_shift ?? 0) - c[2]]);
+				remap.set(i, verts.length);
+				// WoW: the bone's local y is screen up, its local z screen left (in the loader's space)
+				verts.push([d[2], d[1], mesh.uvs[i * 2], mesh.uvs[i * 2 + 1]]);
+			}
+
+			const indices = [];
+			for (let t = 0; t + 2 < mesh.indices.length; t += 3) {
+				const a = remap.get(mesh.indices[t]), bb = remap.get(mesh.indices[t + 1]), cc = remap.get(mesh.indices[t + 2]);
+				if (a !== undefined && bb !== undefined && cc !== undefined)
+					indices.push(a, bb, cc);
+			}
+
+			// its uniform scale, and its spin in the plane of the screen (rotation about its local x, in degrees, unwrapped)
+			const st = first_track(b.scale);
+			const scale_track = st ? { ...st, values: st.values.map(v => +v[0]) } : null;
+			const rt = first_track(b.rotation);
+			let spin_track = null;
+			if (rt) {
+				let last = null;
+				const angles = rt.values.map(q => {
+					let a = 2 * Math.atan2(q[0], q[3]) * 180 / Math.PI;
+					if (last !== null) {
+						while (a - last > 180) a -= 360;
+						while (a - last < -180) a += 360;
+					}
+					return (last = a);
+				});
+				if (angles.some(a => Math.abs(a - angles[0]) > 0.01))
+					spin_track = { ...rt, values: angles };
+			}
+
+			out.push({ shader: m.shader, center: c, verts, indices, scale: scale_track, spin: spin_track, bone, section: m.section });
 		}
 
-		// the bone's scale over time (uniform): first track that has keys
-		let track = null;
-		const st = b.scale;
-		const k = st?.timestamps?.findIndex(t => t && t.length > 0) ?? -1;
-		if (k >= 0)
-			track = { gs: st.globalSeq === 0xFFFF ? -1 : st.globalSeq, interp: st.interpolation ?? 1, times: Array.from(st.timestamps[k]), values: st.values[k].map(v => +v[0]) };
-
-		return { shader: m.shader, center: c, verts, indices: Array.from(mesh.indices), scale: track, section: m.section };
+		return out;
 	}
 
 	/**
@@ -1474,7 +1589,7 @@ class JAExporter {
 			for (let mi = meshes.length - 1; mi >= 0; mi--) {
 				const bb = this.billboard_of(meshes[mi]);
 				if (bb) {
-					this.weapon_billboards.push(bb);
+					this.weapon_billboards.push(...bb);
 					meshes.splice(mi, 1);
 				}
 			}
