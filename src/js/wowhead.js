@@ -117,6 +117,35 @@ function parse_v15(segments, version) {
 	// format: 7X<item>8<bonus>8<item>8<bonus>...87<slot><item>8<bonus>...
 	const equipment = {};
 
+	// every item of the link in its order, with its bonus: the slot markers do not follow one fixed slot
+	// order in every link, so the importer places these by each item's own inventory type
+	const items = [];
+	if (equip_start > 0) {
+		for (let i = equip_start; i < segments.length; i++) {
+			let seg = segments[i] || '';
+			if (seg.startsWith('7') && seg.length >= 2)
+				seg = seg.substring(2);
+
+			if (!seg)
+				continue;
+
+			let item_id = decode(seg);
+			while (item_id >= MAX_ITEM_ID && seg.length > 1) {
+				seg = seg.substring(1);
+				item_id = decode(seg);
+			}
+
+			let bonus = 0;
+			if (i + 1 < segments.length && segments[i + 1] && !segments[i + 1].startsWith('7')) {
+				bonus = decode(segments[i + 1]);
+				i++;
+			}
+
+			if (item_id > 0)
+				items.push({ id: item_id, bonus });
+		}
+	}
+
 	if (equip_start > 0) {
 		let seg_idx = equip_start;
 		let wh_slot = 1;
@@ -186,7 +215,8 @@ function parse_v15(segments, version) {
 		pepe,
 		mount,
 		customizations,
-		equipment
+		equipment,
+		items
 	};
 }
 

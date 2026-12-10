@@ -1413,6 +1413,59 @@ async function apply_import_data(core, data, source) {
 		}
 
 		equipment = data.equipment || {};
+
+		// place the link's items by their own inventory type (a second weapon goes to the off hand)
+		if (data.items?.length) {
+			await DBItems.ensureInitialized();
+
+			// the appearance modifiers an item has, and the one a bonus list picks (bonus type 7)
+			const modifiers_of = new Map();
+			for (const [, row] of await db2.ItemModifiedAppearance.getAllRows()) {
+				if (!modifiers_of.has(row.ItemID))
+					modifiers_of.set(row.ItemID, new Set());
+				modifiers_of.get(row.ItemID).add(row.ItemAppearanceModifierID);
+			}
+
+			const bonus_ids = new Set(data.items.map(i => i.bonus).filter(b => b > 0));
+			const bonus_modifier = new Map();
+			if (bonus_ids.size > 0) {
+				for (const [, row] of await db2.ItemBonus.getAllRows()) {
+					if (row.Type === 7 && bonus_ids.has(row.ParentItemBonusListID))
+						bonus_modifier.set(row.ParentItemBonusListID, row.Value[0]);
+				}
+			}
+
+			const placed = {}, skins = {};
+			let last_slot = null;
+			for (const item of data.items) {
+				let slot_id = DBItems.getItemSlotId(item.id);
+				if (!slot_id) {
+					// not an item: a value right after one that names one of its appearances (artifact weapons)
+					if (last_slot !== null && modifiers_of.get(placed[last_slot])?.has(item.id))
+						skins[last_slot] = item.id;
+
+					last_slot = null;
+					continue;
+				}
+
+				if (slot_id === 16 && placed[16] !== undefined)
+					slot_id = 17;
+
+				last_slot = null;
+				if (placed[slot_id] === undefined) {
+					placed[slot_id] = item.id;
+					last_slot = slot_id;
+					const modifier = bonus_modifier.get(item.bonus);
+					if (modifier !== undefined && modifiers_of.get(item.id)?.has(modifier))
+						skins[slot_id] = modifier;
+				}
+			}
+
+			if (Object.keys(placed).length > 0) {
+				equipment = placed;
+				equipment_skins = skins;
+			}
+		}
 	}
 
 	// external imports always set both shoulders from a single shoulder slot
