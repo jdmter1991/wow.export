@@ -2065,7 +2065,12 @@ const export_char_model = async (core) => {
 
 			const ja_root = ExportHelper.getExportPath(ExportHelper.replaceExtension(file_name, '')) + '_ja';
 			const ja = new JAExporter(new M2Loader(data), { fileDataID: file_data_id, geosetMask: core.view.chrCustGeosets, dataTextures: data_textures, equipment });
-			const ja_result = await ja.export(ja_root, { fileName: file_name, kind: 'skeletal', scale: core.view.config.jaExportScale, name: core.view.config.jaCharacterName || undefined });
+			// jaCharacterRig 'humanoid': on the game's own player skeleton (read from jaGameBase), weapons as sabers
+			const ja_result = await ja.export(ja_root, {
+				fileName: file_name, kind: 'skeletal', scale: core.view.config.jaExportScale, name: core.view.config.jaCharacterName || undefined,
+				rig: core.view.config.jaCharacterRig, gameBase: core.view.config.jaGameBase,
+				sabers: core.view.config.jaCharacterSabers ? String(core.view.config.jaCharacterSabers).split(',').map(s => s.trim()).filter(Boolean) : []
+			});
 			core.view.jaExportLast = ja_result;
 			await export_paths?.writeLine('M2_JA:' + ja_root);
 			helper.mark(ExportHelper.getRelativeExport(ja_root), true);
