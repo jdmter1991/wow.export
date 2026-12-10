@@ -1167,6 +1167,9 @@ class JAExporter {
 			axes = axes.map(rot);
 		}
 
+		if (this.kind === 'weapon' && this.src === this.main_src)
+			pos[2] += this.weapon_shift;
+
 		return { pos, axes };
 	}
 
@@ -1309,6 +1312,12 @@ class JAExporter {
 		this.kind = opts.kind && opts.kind !== 'auto' ? opts.kind : JAExporter.detect_kind(opts.fileName, m2);
 		this.scale = opts.scale ?? 30;
 		this.axes = this.kind === 'weapon' ? AXES_WEAPON : AXES_DEFAULT;
+
+		// a polearm or staff becomes a double-bladed saber (held in the middle, a blade at each end);
+		// opts.weaponStyle 'single' / 'staff' overrides
+		const base_file = path.basename(opts.fileName ?? '').toLowerCase();
+		this.weapon_staff = this.kind === 'weapon' && (opts.weaponStyle === 'staff' || ((opts.weaponStyle ?? 'auto') === 'auto' && /^(polearm|staff|stave)_/.test(base_file)));
+		this.weapon_shift = 0; // game units added to z: a staff's middle goes to the hand
 		this.texture_paths = new Map();
 		this.shader_keys = new Map();
 		this.shaders = [];
@@ -1412,19 +1421,49 @@ class JAExporter {
 		} else if (this.kind === 'weapon') {
 			const surfaces = [];
 			let min_z = Infinity, max_z = -Infinity;
+			if (this.weapon_staff) {
+				// the middle of the shaft goes to the hand
+				let lo = Infinity, hi = -Infinity;
+				for (const m of meshes) {
+					for (let i = 2; i < m.mesh.positions.length; i += 3) {
+						lo = Math.min(lo, m.mesh.positions[i]);
+						hi = Math.max(hi, m.mesh.positions[i]);
+					}
+				}
+
+				this.weapon_shift = Number.isFinite(lo) ? -(lo + hi) / 2 : 0;
+				if (!this.weapon_skeletal) {
+					for (const m of meshes) {
+						for (let i = 2; i < m.mesh.positions.length; i += 3)
+							m.mesh.positions[i] += this.weapon_shift;
+					}
+				}
+			}
+
 			for (const m of meshes) {
 				const parts = this.weapon_skeletal ? JA.split_mesh(m.mesh) : JA.split_mesh({ ...m.mesh, boneIndices: undefined, boneWeights: undefined });
 				parts.forEach((p, i) => surfaces.push({ ...p, name: 'w_' + (parts.length > 1 ? m.name.slice(0, 52) + '_' + i : m.name), shader: m.shader, bone: 0 }));
 				for (let i = 2; i < m.mesh.positions.length; i += 3) {
-					min_z = Math.min(min_z, m.mesh.positions[i]);
-					max_z = Math.max(max_z, m.mesh.positions[i]);
+					min_z = Math.min(min_z, m.mesh.positions[i] + (this.weapon_skeletal ? this.weapon_shift : 0));
+					max_z = Math.max(max_z, m.mesh.positions[i] + (this.weapon_skeletal ? this.weapon_shift : 0));
 				}
 			}
 
 			// blade: from a fifth of the way up to the tip, along +z (a blade tag's x axis points backwards along the blade)
-			const blade_start = Math.max(0, max_z * 0.2);
-			const blade_length = Math.max(1, max_z - blade_start);
+			let blade_start = Math.max(0, max_z * 0.2);
+			let blade_length = Math.max(1, max_z - blade_start);
+			let blade2 = null;
+			if (this.weapon_staff) {
+				// a blade from the outer third of each half to its end, the second one the other way
+				const half = Math.max(1, Math.min(max_z, -min_z));
+				blade_start = half * 0.35;
+				blade_length = Math.max(1, half - blade_start);
+				blade2 = { start: blade_start, length: blade_length };
+			}
+
 			surfaces.push({ ...JA.bolt_triangle([0, 0, blade_start], [0, 0, -1], [0, 1, 0]), name: '*blade1', bone: 0 });
+			if (blade2)
+				surfaces.push({ ...JA.bolt_triangle([0, 0, -blade2.start], [0, 0, 1], [0, -1, 0]), name: '*blade2', bone: 0 });
 
 			const model_path = this.model_dir + '/saber_w.glm';
 			if (this.weapon_skeletal) {
@@ -1443,7 +1482,7 @@ class JAExporter {
 				this.seq_wrap = seq_ms;
 				for (let f = 0; f < num_frames; f++) {
 					const at = f * bones.length * 12;
-					frames.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], at);
+					frames.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, this.weapon_shift], at);
 					for (let b = 0; b < skel.bones.length; b++)
 						this.bone_local(b, anim, f * FRAME_MS, frames, at + (b + 1) * 12);
 				}
@@ -1465,7 +1504,7 @@ class JAExporter {
 			const sab_name = 'wow_' + this.name;
 			result.model = model_path;
 			result.surfaces = surfaces.length;
-			result.saber = { name: sab_name, bladeStart: blade_start, bladeLength: blade_length, min_z, max_z };
+			result.saber = { name: sab_name, bladeStart: blade_start, bladeLength: blade_length, min_z, max_z, staff: this.weapon_staff, shift: this.weapon_shift };
 			this.saber = result.saber;
 		} else {
 			const bones = this.build_bones();
@@ -1621,16 +1660,18 @@ class JAExporter {
 				s.name,
 				'{',
 				'\tname\t\t"' + this.name + '"',
-				'\tsaberType\tSABER_SINGLE',
+				'\tsaberType\t' + (s.staff ? 'SABER_STAFF' : 'SABER_SINGLE'),
 				'\tsaberModel\t"' + result.model + '"',
+				...(s.staff ? ['\tnumBlades\t2'] : []),
 				'\tsaberLength\t' + Math.round(s.bladeLength),
 				'\tsaberRadius\t1.5',
 				'\tnoBlade\t\t1',
+				...(s.staff ? ['\tnoBlade2\t1'] : []),
 				'\tnoDlight\t1',
 				'\tnoWallMarks\t1',
 				'\tnoClashFlare\t1',
 				'\ttrailStyle\t2',
-				'\tsaberStyle\tmedium'
+				...(s.staff ? ['\tsaberStyle\tstaff', '\tsingleBladeStyle\tmedium', '\ttwoHanded\t1', '\tthrowable\t0'] : ['\tsaberStyle\tmedium'])
 			];
 
 			if (effects.bladeEffect)
