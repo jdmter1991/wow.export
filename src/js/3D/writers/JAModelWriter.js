@@ -129,6 +129,11 @@ const split_mesh = (mesh, max_verts = MAX_SURFACE_VERTS, max_bones = MAX_BONE_RE
 
 			part.uvs[dst * 2] = uvs[src * 2];
 			part.uvs[dst * 2 + 1] = uvs[src * 2 + 1];
+			if (mesh.uvs2) {
+				part.uvs2 ??= new Float32Array(n * 2);
+				part.uvs2[dst * 2] = mesh.uvs2[src * 2];
+				part.uvs2[dst * 2 + 1] = mesh.uvs2[src * 2 + 1];
+			}
 
 			if (skinned) {
 				for (let k = 0; k < MAX_WEIGHTS; k++) {

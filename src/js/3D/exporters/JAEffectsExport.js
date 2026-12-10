@@ -155,7 +155,7 @@ const sprite_shader = (name, maps, blend, fps, bloom, mirror = true) => {
  * @returns {Promise<{ files: {path, data}[], shaders: string[], summary: object, bladeEffect: string|null }>}
  */
 const convert_effects = async (m2, ctx) => {
-	const result = { files: [], shaders: [], summary: { particleEmitters: 0, ribbonEmitters: 0, converted: 0, skipped: [], effect: null, playEveryMs: null, notes: [] }, bladeEffect: null };
+	const result = { files: [], shaders: [], nativeShaders: [], summary: { particleEmitters: 0, ribbonEmitters: 0, converted: 0, skipped: [], effect: null, playEveryMs: null, notes: [] }, bladeEffect: null };
 	const data = build_effects_export(m2, {});
 	if (data === null)
 		return result;
@@ -582,9 +582,51 @@ const convert_effects = async (m2, ctx) => {
 			full.exactShaders.push(map ? name : null);
 			if (map)
 				result.shaders.push(sprite_shader(name, [map], p.blendingType, 0, false, false));
+
+			// Multi-texture emitters, exactly: three live layers in one stage ("layerModulate", NicJK renderer).
+			// Layers 2 and 3 lie over the whole quad and scroll; every particle starts them somewhere else and
+			// at its own speed, so there are several variants of the shader and the engine picks one per particle.
+			if (map && p.multiTexture && ctx.export_sprite_texture) {
+				const premultiply = p.blendingType === 3 || p.blendingType === 4;
+				const ids = [0, 1, 2].map(k => ctx.resolve_texture(p.textures[k]));
+				if (ids.every(id => id > 0)) {
+					const colors3 = (p.flags & 0x40000000) !== 0;
+					const l1 = await ctx.export_sprite_texture([ids[0]], { premultiply });
+					const l2 = await ctx.export_sprite_texture([ids[1]], { premultiply });
+					const l3 = await ctx.export_sprite_texture([ids[2]], { premultiply, white: !colors3 });
+					const stage1 = sprite_shader('x', [l1], p.blendingType, 0, false, false).split('\n').filter(l => /^\t\t(blendFunc|rgbGen|alphaGen)/.test(l));
+					const blend_line = stage1.find(l => l.includes('blendFunc'));
+					const rows = Math.max(1, p.textureRows), cols = Math.max(1, p.textureCols);
+					const scale = p.multiTextureScale ?? [1, 1];
+					const mid = p.multiTextureScrollMid ?? [[0, 0], [0, 0]], range = p.multiTextureScrollRange ?? [[0, 0], [0, 0]];
+					// a small fixed random sequence: the same export gives the same files
+					let seed = 0x9E3779B9 ^ (p.index * 7919);
+					const rnd = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+					const VARIANTS = 8;
+					const layers_name = 'gfx/effects/wow/' + ctx.name + '_p' + p.index + 'm';
+					for (let v = 0; v < VARIANTS; v++) {
+						const out = [layers_name + v, '{', '\tcull disable', '\t{', '\t\tmap ' + l1, ...stage1, '\t}'];
+						[l2, l3].forEach((layer_map, k) => {
+							const s = scale[k] || 1;
+							const du = mid[k][0] + range[k][0] * (rnd() * 2 - 1), dv = mid[k][1] + range[k][1] * (rnd() * 2 - 1);
+							out.push('\t{', '\t\tmap ' + layer_map, blend_line, '\t\trgbGen identity',
+								'\t\tlayerModulate' + (k === 1 ? ((p.flags & 0x20000000) !== 0 ? ' rgb4x' : ' rgb2x') : ''),
+								// the quad's own corner coordinates (the image itself runs right to left), then the particle's start and scroll
+								'\t\ttcMod scale ' + num(-cols * s) + ' ' + num(rows * s),
+								'\t\ttcMod transform 1 0 0 1 ' + num(rnd()) + ' ' + num(rnd()),
+								'\t\ttcMod scroll ' + num(du) + ' ' + num(dv), '\t}');
+						});
+						out.push('}', '');
+						result.nativeShaders.push(out.join('\n'));
+					}
+
+					p.layerShaders = { name: layers_name, count: VARIANTS };
+				}
+			}
 		}
 
-		full.layerGains = full.particles.map(p => layer_gains[p.index] ?? 1);
+		// (with live layers nothing is missing from a multi-texture emitter, so its light is not scaled)
+		full.layerGains = full.particles.map(p => (p.layerShaders ? 1 : layer_gains[p.index] ?? 1));
 		full.frames = full.particles.map(p => (ctx.emitter_frame ? ctx.emitter_frame(p.position, p.bone) : null));
 		full.format = 'wow.export/effects-ja';
 		full.game = {
@@ -659,6 +701,8 @@ const m2fx_text = (parts, anim = null) => {
 
 			out.push('\tparticle', '\t{');
 			out.push('\t\tshader "' + shader + '"');
+			if (p.layerShaders)
+				out.push('\t\tlayers "' + p.layerShaders.name + '" ' + p.layerShaders.count);
 			out.push('\t\tflags ' + (p.flags >>> 0) + ' blend ' + p.blendingType + ' emitter ' + p.emitterType + ' headtail ' + p.headOrTail + ' rows ' + Math.max(1, p.textureRows) + ' cols ' + Math.max(1, p.textureCols));
 			out.push('\t\tpos ' + p.position.map(f).join(' '));
 			// place (game units) and x, y, z axes of the emitter in the game model

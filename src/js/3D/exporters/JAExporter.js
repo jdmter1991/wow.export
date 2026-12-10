@@ -355,6 +355,8 @@ class JAExporter {
 				for (let x = 0; x < w; x++) {
 					const o = (y * w + x) * 4;
 					let r = first.px[o] / 255, g = first.px[o + 1] / 255, b = first.px[o + 2] / 255, a = first.px[o + 3] / 255;
+					if (opts.white)
+						r = g = b = 1; // a layer that only contributes its alpha
 					for (let k = 1; k < layers.length; k++) {
 						const l = layers[k];
 						const s = scales[k - 1] || 1;
@@ -393,7 +395,56 @@ class JAExporter {
 	 * @param {number[]} rel scroll of the second texture relative to the layer, uv per second
 	 * @returns {{ maps: string[], fps: number }|null}
 	 */
-	async bake_multiplied_layer(base_id, over_id, rel, mode = { rgb: 1, alpha: 'mul' }) {
+	/**
+	 * The second UV set of a mesh section as a function of the first: uv2 = m * uv1 + t (least squares).
+	 * A game model has one UV set, so a layer drawn with the second set is placed by this.
+	 * Returns { m: [a, b, c, d], t: [x, y], error } (error: the largest miss, in UV units) or null.
+	 */
+	section_uv2_fit(skin, section_index) {
+		const m2 = this.src.m2;
+		const sub = skin.subMeshes[section_index];
+		if (!m2.uv2 || !sub)
+			return null;
+
+		const seen = new Set();
+		for (let i = 0; i < sub.triangleCount; i++)
+			seen.add(skin.indices[skin.triangles[sub.triangleStart + i]]);
+
+		const ids = [...seen];
+		const n = ids.length;
+		if (n < 3)
+			return null;
+
+		// normal equations of [u v 1] -> u2 and -> v2
+		let suu = 0, suv = 0, svv = 0, su = 0, sv = 0;
+		const r = [[0, 0, 0], [0, 0, 0]];
+		for (const id of ids) {
+			const u = m2.uv[id * 2], v = m2.uv[id * 2 + 1];
+			suu += u * u; suv += u * v; svv += v * v; su += u; sv += v;
+			for (let k = 0; k < 2; k++) {
+				const w = m2.uv2[id * 2 + k];
+				r[k][0] += u * w; r[k][1] += v * w; r[k][2] += w;
+			}
+		}
+
+		const A = [[suu, suv, su], [suv, svv, sv], [su, sv, n]];
+		const det = (m) => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+		const d = det(A);
+		if (Math.abs(d) < 1e-9)
+			return null;
+
+		const solve = (rhs) => [0, 1, 2].map(c => det(A.map((row, i) => row.map((x, j) => (j === c ? rhs[i] : x)))) / d);
+		const x = solve(r[0]), y = solve(r[1]);
+		let error = 0;
+		for (const id of ids) {
+			const u = m2.uv[id * 2], v = m2.uv[id * 2 + 1];
+			error = Math.max(error, Math.abs(x[0] * u + x[1] * v + x[2] - m2.uv2[id * 2]), Math.abs(y[0] * u + y[1] * v + y[2] - m2.uv2[id * 2 + 1]));
+		}
+
+		return { m: [x[0], x[1], y[0], y[1]], t: [x[2], y[2]], error };
+	}
+
+	async bake_multiplied_layer(base_id, over_id, rel, mode = { rgb: 1, alpha: 'mul' }, fit = null) {
 		const base = await this.load_pixels(base_id), over = await this.load_pixels(over_id);
 		if (!base || !over)
 			return null;
@@ -415,7 +466,11 @@ class JAExporter {
 			for (let y = 0; y < h; y++) {
 				for (let x = 0; x < w; x++) {
 					const bo = ((y * step) * base.w + x * step) * 4;
-					let u = (x / w + ou) % 1, v = (y / h + ov) % 1;
+					let u = x / w, v = y / h;
+					if (fit)
+						[u, v] = [fit.m[0] * u + fit.m[1] * v + fit.t[0], fit.m[2] * u + fit.m[3] * v + fit.t[1]];
+
+					u = (u + ou) % 1; v = (v + ov) % 1;
 					if (u < 0) u += 1;
 					if (v < 0) v += 1;
 					const oo = (Math.min(over.h - 1, Math.floor(v * over.h)) * over.w + Math.min(over.w - 1, Math.floor(u * over.w))) * 4;
@@ -626,7 +681,30 @@ class JAExporter {
 						Combiners_Opaque_Opaque: { rgb: 1, alpha: 'one' }
 					};
 					const mode = modes[ps];
-					const baked = mode && last && last.blend >= 2 && typeof last.id === 'number' && !last.frames ? await this.bake_multiplied_layer(last.id, file_data_id, rel, mode) : null;
+					// WoW gives this texture the mesh's second UV set when the draw's vertex shader says so
+					let fit = null;
+					if (ShaderMapper.getVertexShader(count, unit.shaderID) === 'Diffuse_T1_T2' && t === 1) {
+						fit = this.section_uv2_fit(skin, section_index);
+						if (fit === null)
+							this.issue('mesh section ' + section_index + ': texture ' + path.posix.basename(map) + ' uses the second UV set, which could not be related to the first; the first is used');
+						else if (fit.error > 0.02)
+							this.issue('mesh section ' + section_index + ': texture ' + path.posix.basename(map) + ' uses the second UV set; placed from the first with an error of up to ' + fit.error.toFixed(3) + ' of the texture');
+						if (fit && Math.abs(fit.m[0] - 1) + Math.abs(fit.m[1]) + Math.abs(fit.m[2]) + Math.abs(fit.m[3] - 1) + Math.abs(fit.t[0]) + Math.abs(fit.t[1]) < 1e-4)
+							fit = null; // the two sets are the same
+					}
+
+					const baked = mode && last && last.blend >= 2 && typeof last.id === 'number' && !last.frames ? await this.bake_multiplied_layer(last.id, file_data_id, rel, mode, fit) : null;
+
+					// the same two textures as a live pair for a renderer with "layerModulate" (the .mtr file):
+					// each keeps its own scroll, nothing is baked
+					if (mode && last && !last.layer && last.blend >= 2 && (ps === 'Combiners_Mod_Mod2x' || ps === 'Combiners_Mod_Mod'))
+					{
+						// (its second UV set comes with the model, in the .uv2 file)
+						last.layer = { map, scroll, x2: ps === 'Combiners_Mod_Mod2x', fit: null };
+						if (ShaderMapper.getVertexShader(count, unit.shaderID) === 'Diffuse_T1_T2')
+							this.needs_uv2 = true;
+					}
+
 					if (baked) {
 						// the product of the two textures, as a loop of frames
 						last.frames = baked.maps;
@@ -678,14 +756,46 @@ class JAExporter {
 		return name;
 	}
 
-	shader_text() {
+	shader_text(native = false) {
 		const out = ['// ' + this.name + ' - made by wow.export from a World of Warcraft model', ''];
+		if (native)
+			out.push('// read in place of the .shader file by renderers that know material files; "layerModulate" needs NicJK', '');
+
+		const blend_func = ['', '', 'GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA', 'GL_ONE GL_ONE', 'GL_SRC_ALPHA GL_ONE', 'GL_DST_COLOR GL_ZERO', 'GL_DST_COLOR GL_SRC_COLOR', 'GL_ONE GL_ONE_MINUS_SRC_ALPHA'];
 		for (const sh of this.shaders) {
 			out.push(sh.name, '{');
 			if (sh.two_sided)
 				out.push('\tcull disable');
 
 			for (const st of sh.stages) {
+				if (native && st.layer) {
+					// WoW's two-texture pixel shader: colour x texture x texture (x 2), alpha likewise, one blend
+					const rgb = (st.tint ?? [1, 1, 1]).map(c => Math.max(0, Math.min(1, c)));
+					const opacity = Math.max(0, Math.min(1, st.opacity ?? 1));
+					out.push('\t{', '\t\tmap ' + st.map, '\t\tblendFunc ' + blend_func[st.blend]);
+					if (!st.unlit && st.blend === 2)
+						out.push('\t\trgbGen lightingDiffuse');
+					else
+						out.push(rgb.every(c => c > 0.99) ? '\t\trgbGen identity' : '\t\trgbGen const ( ' + rgb.map(c => c.toFixed(3)).join(' ') + ' )');
+
+					if (opacity < 0.995)
+						out.push('\t\talphaGen const ' + opacity.toFixed(3));
+
+					if (st.scroll)
+						out.push('\t\ttcMod scroll ' + st.scroll[0].toFixed(4) + ' ' + st.scroll[1].toFixed(4));
+
+					out.push('\t}', '\t{', '\t\tmap ' + st.layer.map, '\t\tblendFunc ' + blend_func[st.blend], '\t\trgbGen identity', '\t\tlayerModulate' + (st.layer.x2 ? ' 2x' : ''));
+					// (the mesh's second UV set, from its first)
+					if (st.layer.fit)
+						out.push('\t\ttcMod transform ' + [st.layer.fit.m[0], st.layer.fit.m[2], st.layer.fit.m[1], st.layer.fit.m[3], st.layer.fit.t[0], st.layer.fit.t[1]].map(v => v.toFixed(5)).join(' '));
+
+					if (st.layer.scroll)
+						out.push('\t\ttcMod scroll ' + st.layer.scroll[0].toFixed(4) + ' ' + st.layer.scroll[1].toFixed(4));
+
+					out.push('\t}');
+					continue;
+				}
+
 				if (st.frames?.length > 1)
 					out.push('\t{', '\t\tanimMap ' + st.fps.toFixed(3) + ' ' + st.frames.join(' '));
 				else
@@ -859,6 +969,11 @@ class JAExporter {
 
 				mesh.uvs[dst * 2] = m2.uv[src * 2];
 				mesh.uvs[dst * 2 + 1] = m2.uv[src * 2 + 1];
+				if (m2.uv2) {
+					mesh.uvs2 ??= new Float32Array(mesh.uvs.length);
+					mesh.uvs2[dst * 2] = m2.uv2[src * 2];
+					mesh.uvs2[dst * 2 + 1] = m2.uv2[src * 2 + 1];
+				}
 				if (this.src.rigidBone !== undefined) {
 					// an attached model moves with one bone of the character
 					mesh.boneIndices[dst * 4] = this.src.rigidBone + this.bone_offset;
@@ -1337,14 +1452,14 @@ class JAExporter {
 				const gla_name = this.model_dir + '/saber_w';
 				const gla = JA.write_gla({ name: gla_name, bones, frames, numFrames: num_frames });
 				await this.write_file(gla_name + '.gla', gla.data);
-				await this.write_file(model_path, JA.write_glm({ name: model_path, animName: gla_name, numBones: bones.length, surfaces }));
+				await this.write_file(model_path, JA.write_glm({ name: model_path, animName: gla_name, numBones: bones.length, surfaces: (this.glm_surfaces = surfaces) }));
 				result.weaponAnimation = { frames: num_frames, fps: Math.round(1000 / FRAME_MS), seconds: num_frames * FRAME_MS / 1000 };
 				this.weapon_anim = result.weaponAnimation;
 				this.issue('the weapon keeps its skeleton and a ' + (num_frames * FRAME_MS / 1000).toFixed(1) + ' s loop of its first animation; the NicJK emitter module plays it, the original game shows its first frame');
 				if (gla.clipped > 0)
 					this.issue(gla.clipped + ' bone translations were outside the 512 unit range of the skeleton format and were clipped');
 			} else {
-				await this.write_file(model_path, JA.write_glm({ name: model_path, animName: '*default', numBones: 1, surfaces }));
+				await this.write_file(model_path, JA.write_glm({ name: model_path, animName: '*default', numBones: 1, surfaces: (this.glm_surfaces = surfaces) }));
 			}
 
 			const sab_name = 'wow_' + this.name;
@@ -1385,7 +1500,7 @@ class JAExporter {
 				this.issue(this.billboard_bones.size + ' bones always face the camera in WoW; in the game they keep their animated direction');
 
 			const model_path = this.model_dir + '/model.glm';
-			await this.write_file(model_path, JA.write_glm({ name: model_path, animName: gla_name, numBones: bones.length, surfaces }));
+			await this.write_file(model_path, JA.write_glm({ name: model_path, animName: gla_name, numBones: bones.length, surfaces: (this.glm_surfaces = surfaces) }));
 			await this.write_file(gla_name + '.gla', gla.data);
 			await this.write_file(this.model_dir + '/animation.cfg', this.animation_cfg(anim.sequences));
 			await this.write_file(this.model_dir + '/model_default.skin', surfaces.filter(s => !(s.flags & JA.G2SURFACEFLAG_ISBOLT)).map(s => s.name + ',' + s.shader).join('\n') + '\n');
@@ -1451,6 +1566,8 @@ class JAExporter {
 		for (const sh of effects.shaders)
 			this.fx_shaders = (this.fx_shaders ?? []).concat(sh);
 
+		this.fx_shaders_native = (this.fx_shaders_native ?? []).concat(effects.nativeShaders ?? []);
+
 		result.effects = effects.summary;
 
 		// effects of worn equipment: one effect file per piece, to be played at its bolt
@@ -1491,6 +1608,7 @@ class JAExporter {
 				await this.write_file(f.path, f.data);
 
 			this.fx_shaders = (this.fx_shaders ?? []).concat(eq_fx.shaders);
+			this.fx_shaders_native = (this.fx_shaders_native ?? []).concat(eq_fx.nativeShaders ?? []);
 			if (eq_fx.summary.effect) {
 				result.equipmentEffects.push({ piece: eq.name, effect: eq_fx.summary.effect, bolt: attachment ? '*att_' + eq.attachmentId : null, playEveryMs: eq_fx.summary.playEveryMs, converted: eq_fx.summary.converted, skipped: eq_fx.summary.skipped.length });
 				this.issue(eq.name + ': its effect ' + eq_fx.summary.effect + ' is written, but the original game cannot attach a looping effect to a model part; it is not shown until an engine extension plays it');
@@ -1522,6 +1640,27 @@ class JAExporter {
 			await this.write_file('ext_data/sabers/' + s.name + '.sab', sab.join('\n'));
 		}
 
+		// the second UV set of every surface, for layers WoW draws with it (read by the NicJK renderer)
+		if (this.needs_uv2 && this.glm_surfaces && /\.glm$/.test(result.model ?? '')) {
+			const total = this.glm_surfaces.reduce((n, s) => n + s.positions.length / 3, 0);
+			const buf = Buffer.alloc(12 + this.glm_surfaces.length * 4 + total * 8);
+			buf.write('GUV2', 0, 'latin1');
+			buf.writeInt32LE(1, 4);
+			buf.writeInt32LE(this.glm_surfaces.length, 8);
+			let at = 12;
+			for (const s of this.glm_surfaces) {
+				const count = s.positions.length / 3;
+				const uv = s.uvs2 ?? s.uvs;
+				buf.writeInt32LE(count, at); at += 4;
+				for (let i = 0; i < count * 2; i++, at += 4)
+					buf.writeFloatLE(uv?.[i] ?? 0, at);
+			}
+
+			const uv2_path = result.model.replace(/\.glm$/, '.uv2');
+			await this.write_file(uv2_path, buf);
+			result.secondUVs = uv2_path;
+		}
+
 		if (this.native_parts.length > 0 || this.weapon_anim) {
 			const m2fx = result.model.replace(/\.(glm|md3)$/, '.m2fx');
 			await this.write_file(m2fx, m2fx_text(this.native_parts, this.weapon_anim));
@@ -1533,6 +1672,19 @@ class JAExporter {
 			shader_text += '\n' + this.fx_shaders.join('\n');
 
 		await this.write_file('shaders/wow_' + this.name + '.shader', shader_text);
+
+		// the exact version of layered materials, for NicJK
+		if (this.shaders.some(sh => sh.stages.some(st => st.layer)) || this.fx_shaders_native?.length) {
+			let native_text = this.shader_text(true);
+			if (this.fx_shaders?.length)
+				native_text += '\n' + this.fx_shaders.join('\n');
+
+			if (this.fx_shaders_native?.length)
+				native_text += '\n' + this.fx_shaders_native.join('\n');
+
+			await this.write_file('shaders/wow_' + this.name + '.mtr', native_text);
+			result.nativeMaterials = 'shaders/wow_' + this.name + '.mtr';
+		}
 
 		result.winding = this.winding;
 		result.scale = this.scale;
