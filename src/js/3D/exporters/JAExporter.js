@@ -1313,10 +1313,9 @@ class JAExporter {
 		this.scale = opts.scale ?? 30;
 		this.axes = this.kind === 'weapon' ? AXES_WEAPON : AXES_DEFAULT;
 
-		// a polearm or staff becomes a double-bladed saber (held in the middle, a blade at each end);
-		// opts.weaponStyle 'single' / 'staff' overrides
-		const base_file = path.basename(opts.fileName ?? '').toLowerCase();
-		this.weapon_staff = this.kind === 'weapon' && (opts.weaponStyle === 'staff' || ((opts.weaponStyle ?? 'auto') === 'auto' && /^(polearm|staff|stave)_/.test(base_file)));
+		// opts.weaponStyle 'staff': a double-bladed saber (held in the middle, a blade at each end);
+		// otherwise a single saber held where WoW holds the weapon
+		this.weapon_staff = this.kind === 'weapon' && opts.weaponStyle === 'staff';
 		this.weapon_shift = 0; // game units added to z: a staff's middle goes to the hand
 		this.texture_paths = new Map();
 		this.shader_keys = new Map();

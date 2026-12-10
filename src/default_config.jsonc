@@ -70,6 +70,7 @@
 	"modelViewerMaxParticles": 4096,
 	"modelsExportEffects": true,
 	"jaExportKind": "auto",
+	"jaWeaponStyle": "single",
 	"jaExportScale": 30,
 	"jaMapCompiler": "",
 	"jaEffectsBloom": false,

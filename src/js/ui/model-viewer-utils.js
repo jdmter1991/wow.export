@@ -468,6 +468,7 @@ const export_model = async (options) => {
 				name: ja_name,
 				fileName: file_name,
 				kind: core.view.config.jaExportKind,
+				weaponStyle: core.view.config.jaWeaponStyle,
 				scale: core.view.config.jaExportScale
 			});
 
