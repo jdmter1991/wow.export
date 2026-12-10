@@ -15,6 +15,7 @@ uniform float u_multi_scale;  // 2 or 4
 uniform int u_multi_colors;   // 2 or 3 layers contribute colour
 uniform int u_blend_mode;   // M2 blend value (0..7)
 uniform float u_alpha_test;
+uniform float u_gain; // brightness of additive effects
 
 out vec4 frag_color;
 
@@ -52,10 +53,11 @@ void main() {
 	// transparent, so the glow also has to add opacity or it would only be
 	// visible where it overlaps the model.
 	if (u_blend_mode == 4) {
-		vec3 rgb = color.rgb * color.a;
+		vec3 rgb = color.rgb * color.a * u_gain;
 		color = vec4(rgb, min(1.0, max(rgb.r, max(rgb.g, rgb.b))));
 	} else if (u_blend_mode == 3) {
-		color = vec4(color.rgb, min(1.0, max(color.r, max(color.g, color.b))));
+		vec3 rgb = color.rgb * u_gain;
+		color = vec4(rgb, min(1.0, max(rgb.r, max(rgb.g, rgb.b))));
 	}
 
 	frag_color = color;

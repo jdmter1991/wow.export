@@ -1064,6 +1064,9 @@ class JAExporter {
 
 			if (eq_fx.native) {
 				eq_fx.native.game.piece = eq.name;
+				// (the runtime places a part at its bolt; emitter positions stay in the piece's own space)
+				if (attachment)
+					eq_fx.native.game.origin = [0, 0, 0];
 				eq_fx.native.game.bone = attachment ? attachment.bone + 1 : null;
 				eq_fx.native.game.offset = off;
 				this.native_parts.push(eq_fx.native);

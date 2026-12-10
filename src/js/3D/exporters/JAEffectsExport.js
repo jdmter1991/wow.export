@@ -22,7 +22,7 @@ const FRAME_INTERVAL_MS = 16; // a saber's blade effect is played once per rende
 const LOOP_INTERVAL_MS = 50; // for effects played by a looping runner (fx_runner, map effects)
 // The game draws effect colours brighter than their value. Measured in game against the model
 // viewer with the orb of Varian's sword (same core and inner ring colour at 0.7, no bloom).
-const COLOR_SCALE = 0.7;
+const COLOR_SCALE = 0.875; // 0.7 for the game's brightness x 1.25, the viewer's gain for additive particles
 const STEADY_LIFE_MS = 50; // life of the sprites that redraw a bone-following emitter
 
 const num = (v) => {

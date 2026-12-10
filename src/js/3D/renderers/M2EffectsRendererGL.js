@@ -34,6 +34,8 @@ const MAX_WARMUP = 6;
 // ticks simulated per frame at most; beyond this the simulation drops time instead of stalling
 const MAX_TICKS_PER_FRAME = 8;
 
+const ADDITIVE_PARTICLE_GAIN = 1.25;
+
 class EffectBatch {
 	constructor(ctx, quads) {
 		this.ctx = ctx;
@@ -347,6 +349,9 @@ class M2EffectsRendererGL {
 
 				shader.set_uniform_1i('u_texture_count', texture_count);
 				shader.set_uniform_1i('u_blend_mode', blend);
+				// additive particles are drawn brighter than their plain values: measured against Wowhead's
+				// viewer on the orb of Varian's Blade (same hot-core area and average colour at 1.25)
+				shader.set_uniform_1f('u_gain', ADDITIVE_PARTICLE_GAIN);
 
 				// multi-texture emitters: layers are multiplied and scaled by 2 or 4, with two or three colour layers
 				shader.set_uniform_1i('u_multi_texture', def.multiTexture ? 1 : 0);
@@ -387,6 +392,7 @@ class M2EffectsRendererGL {
 				shader.set_uniform_1i('u_texture_count', 1);
 				shader.set_uniform_1i('u_multi_texture', 0);
 				shader.set_uniform_1i('u_blend_mode', blend);
+				shader.set_uniform_1f('u_gain', 1);
 
 				this._apply_blend(blend);
 				ctx.set_depth_write(blend < 2);
