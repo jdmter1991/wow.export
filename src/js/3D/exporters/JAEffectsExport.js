@@ -20,6 +20,7 @@ const { build_effects_export } = require('./M2EffectsExport');
 const MAX_PRIMITIVES = 24; // per effect file
 const FRAME_INTERVAL_MS = 16; // a saber's blade effect is played once per rendered frame
 const LOOP_INTERVAL_MS = 50; // for effects played by a looping runner (fx_runner, map effects)
+const COLOR_SCALE = 0.5;
 
 const num = (v) => {
 	const s = (Math.round(v * 1000) / 1000).toString();
@@ -87,6 +88,22 @@ const reduce_curve = (track, to_number = (v) => v, fade_in_skip = false) => {
 	return { start: first, end: last, flags: 'linear', parm: null, lossy: true };
 };
 
+/**
+ * The game picks a random value in the count range and rounds it. Build a range
+ * (narrower than 1, wider ones get scaled by a user setting) whose rounded value
+ * averages to the wanted number of particles per play.
+ */
+const count_range = (wanted) => {
+	const n = Math.floor(wanted);
+	const frac = wanted - n;
+	if (frac < 0.02)
+		return num(Math.max(n, 0));
+
+	// values below n + 0.5 round to n, the rest to n + 1: put `frac` of the range above it
+	const width = 0.98;
+	return num(n + 0.5 - (1 - frac) * width) + ' ' + num(n + 0.5 + frac * width);
+};
+
 const sprite_shader = (name, maps, blend, fps) => {
 	const out = [name, '{', '\tcull disable', '\t{'];
 	if (maps.length > 1)
@@ -113,7 +130,9 @@ const sprite_shader = (name, maps, blend, fps) => {
 			out.push('\t\tblendFunc GL_ONE GL_ONE_MINUS_SRC_ALPHA', '\t\trgbGen vertex', '\t\talphaGen vertex');
 			break;
 		default:
-			out.push('\t\tblendFunc GL_SRC_ALPHA GL_ONE', '\t\trgbGen vertex');
+			// the game multiplies a particle's colour by its alpha itself and leaves the vertex alpha empty,
+			// so additive sprites must not use the source alpha
+			out.push('\t\tblendFunc GL_ONE GL_ONE', '\t\trgbGen vertex');
 	}
 
 	out.push('\t}', '}', '');
@@ -149,7 +168,8 @@ const convert_effects = async (m2, ctx) => {
 
 	// model space -> the effect's own axes. A blade tag gives the effect the axes
 	// (model y, -model z, model x); elsewhere the effect uses world axes directly.
-	const to_fx = (v) => (is_weapon ? [v[1], -v[2], v[0]] : v);
+	// (measured in game with markers: the effect's first axis is the tag's x axis, which points back along the blade)
+	const to_fx = (v) => (is_weapon ? [-v[2], v[1], v[0]] : v);
 	const origin = ctx.origin ?? [0, 0, 0];
 
 	const prims = [];
@@ -260,7 +280,7 @@ const convert_effects = async (m2, ctx) => {
 			spawn_flags.push('cheapOrgCalc', 'absoluteVel', 'absoluteAccel');
 
 		const per_play = rate * interval / 1000;
-		lines.push('\tcount\t\t\t' + (per_play >= 1 ? range(Math.floor(per_play), Math.ceil(per_play)) : range(0, per_play * 2)));
+		lines.push('\tcount\t\t\t' + count_range(per_play));
 		lines.push('\tlife\t\t\t' + range(Math.max(50, (life - Math.abs(p.lifespanVary)) * 1000), (life + Math.abs(p.lifespanVary)) * 1000));
 		if (!is_weapon)
 			lines.push('\tdelay\t\t\t0 ' + interval);
@@ -328,28 +348,57 @@ const convert_effects = async (m2, ctx) => {
 		if (p.spin !== 0 || p.spinVary !== 0)
 			lines.push('\trotationDelta\t' + range((p.spin - p.spinVary) * deg / 10, (p.spin + p.spinVary) * deg / 10)); // the game turns a particle by a hundredth of this per millisecond
 
-		const group = (name, curve, fmt) => {
+		const curve_at = lines.length; // the value curves are inserted here
+		const group = (out, name, curve, fmt) => {
 			if (curve.start === null)
 				return;
 
-			lines.push('\t' + name, '\t{', '\t\tstart\t\t\t' + fmt(curve.start));
+			out.push('\t' + name, '\t{', '\t\tstart\t\t\t' + fmt(curve.start));
 			if (curve.flags !== null) {
-				lines.push('\t\tend\t\t\t\t' + fmt(curve.end));
+				out.push('\t\tend\t\t\t\t' + fmt(curve.end));
 				if (curve.parm !== null)
-					lines.push('\t\tparm\t\t\t' + curve.parm);
+					out.push('\t\tparm\t\t\t' + curve.parm);
 
-				lines.push('\t\tflags\t\t\t' + curve.flags);
+				out.push('\t\tflags\t\t\t' + curve.flags);
 			}
 
-			lines.push('\t}');
+			out.push('\t}');
 			if (curve.lossy)
 				notes.push(name + ' has three different keys; start and end are kept');
 		};
 
 		const color_mult = p.colorMult ?? 1, alpha_mult = p.alphaMult ?? 1;
-		group('rgb', reduce_curve(p.colorTrack, v => v.map(c => Math.min(1, c / 255 * color_mult))), v => v.map(num).join(' '));
-		group('alpha', reduce_curve(p.alphaTrack, v => Math.min(1, v * alpha_mult), true), num);
-		group('size', reduce_curve(p.scaleTrack, v => v[0] * scale), num);
+		// the game draws effect colours at twice their value (its overbright range), so they are halved here;
+		// checked in game against the model viewer with the orb of Varian's sword
+		const to_rgb = v => v.map(c => Math.min(1, c / 255 * color_mult * COLOR_SCALE));
+		const to_alpha = v => Math.min(1, v * alpha_mult);
+		const to_size = v => v[0] * scale;
+		const fmt_rgb = v => v.map(num).join(' ');
+
+		// A particle that does not move can be played as two particles in a row (first key to
+		// middle key, then middle key to last key), which keeps all three keys of its curves.
+		const curves3 = [p.colorTrack, p.alphaTrack, p.scaleTrack].every(c => c?.values?.length === 3);
+		const mid_time = curves3 ? (p.alphaTrack.times[1] ?? 0.5) : 0;
+		const any_lossy = curves3 && [reduce_curve(p.colorTrack, to_rgb), reduce_curve(p.alphaTrack, to_alpha, true), reduce_curve(p.scaleTrack, to_size)].some(c => c.lossy);
+		const two_phase = any_lossy && speed === 0 && !(gravity !== 0) && mid_time > 0.05 && mid_time < 0.95 && prims.length + 2 <= MAX_PRIMITIVES;
+
+		const phases = [];
+		if (two_phase) {
+			for (const [a, b] of [[0, 1], [1, 2]]) {
+				const out = [];
+				const seg = (track, conv) => ({ start: conv(track.values[a]), end: conv(track.values[b]), flags: 'linear', parm: null, lossy: false });
+				group(out, 'rgb', seg(p.colorTrack, to_rgb), fmt_rgb);
+				group(out, 'alpha', seg(p.alphaTrack, to_alpha), num);
+				group(out, 'size', seg(p.scaleTrack, to_size), num);
+				phases.push({ curves: out, from: a === 0 ? 0 : mid_time, to: a === 0 ? mid_time : 1 });
+			}
+		} else {
+			const out = [];
+			group(out, 'rgb', reduce_curve(p.colorTrack, to_rgb), fmt_rgb);
+			group(out, 'alpha', reduce_curve(p.alphaTrack, to_alpha, true), num);
+			group(out, 'size', reduce_curve(p.scaleTrack, to_size), num);
+			phases.push({ curves: out, from: 0, to: 1 });
+		}
 
 		if (p.scaleTrack?.values?.some(v => Math.abs(v[0] - v[1]) > 1e-4 * Math.max(1, Math.abs(v[0]))))
 			notes.push('particles are not square in WoW; the width is used for both sides');
@@ -371,7 +420,27 @@ const convert_effects = async (m2, ctx) => {
 			lines.push('\t\t' + s);
 
 		lines.push('\t]', '}', '');
-		prims.push(lines.join('\n'));
+		for (let i = 0; i < phases.length; i++) {
+			const ph = phases[i];
+			const out = lines.slice();
+			out.splice(curve_at, 0, ...ph.curves);
+			if (phases.length > 1) {
+				// this part of the particle's life, started when the part before it ends
+				const span = ph.to - ph.from;
+				const life_line = out.findIndex(l => l.startsWith('\tlife'));
+				out[life_line] = '\tlife\t\t\t' + num(life * span * 1000);
+				const delay_line = out.findIndex(l => l.startsWith('\tdelay'));
+				if (delay_line !== -1)
+					out.splice(delay_line, 1);
+
+				const delay = life * ph.from * 1000;
+				out.splice(life_line + 1, 0, '\tdelay\t\t\t' + (is_weapon ? num(delay) : num(delay) + ' ' + num(delay + interval)));
+				out[2] = '\tname\t\t\tp' + p.index + (i === 0 ? 'a' : 'b');
+			}
+
+			prims.push(out.join('\n'));
+		}
+
 		summary.converted++;
 
 		for (const n of notes)

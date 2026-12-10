@@ -162,10 +162,10 @@ class JAMapBuilder {
 	 * @param {object} opts { scale, out, solidDoodads, log }
 	 */
 	constructor(export_dir, name, opts = {}) {
-		this.dir = export_dir;
+		this.dir = path.resolve(export_dir);
 		this.name = slug(name, 24);
 		this.scale = opts.scale ?? 30;
-		this.out = opts.out ?? path.join(export_dir, this.name + '_ja');
+		this.out = path.resolve(opts.out ?? path.join(export_dir, this.name + '_ja'));
 		this.base = path.join(this.out, 'base');
 		this.solid_doodads = opts.solidDoodads ?? false;
 		this.log = opts.log ?? (() => {});
@@ -298,6 +298,7 @@ class JAMapBuilder {
 				lines.push('vn ' + nrm[i * 3].toFixed(4) + ' ' + nrm[i * 3 + 2].toFixed(4) + ' ' + (-nrm[i * 3 + 1]).toFixed(4));
 
 			let g = 0;
+			const used_shaders = new Set();
 			for (const [material, corners] of obj.groups) {
 				if (corners.length === 0)
 					continue;
@@ -310,6 +311,7 @@ class JAMapBuilder {
 						this.issue(path.basename(file) + ': material ' + (material || '(none)') + ' has no texture');
 				}
 
+				used_shaders.add(shader);
 				lines.push('g part' + (g++), 'usemtl ' + shader);
 				const ref = (c) => (c[0] + 1) + '/' + (c[1] >= 0 ? c[1] + 1 : '') + (c[2] >= 0 ? '/' + (c[2] + 1) : '');
 				for (let t = 0; t + 2 < corners.length; t += 3) {
@@ -327,8 +329,10 @@ class JAMapBuilder {
 			while (taken.has(model))
 				model = this.model_dir + '/' + base.slice(0, 36) + '_' + (n++) + '.obj';
 
+			// the compiler's OBJ reader wants every material named in the .mtl
+			lines.splice(1, 0, 'mtllib ' + path.posix.basename(model).replace(/\.obj$/, '.mtl'));
 			await this.write(model, lines.join('\n') + '\n');
-			await this.write(model.replace(/\.obj$/, '.mtl'), '# made by wow.export\n');
+			await this.write(model.replace(/\.obj$/, '.mtl'), '# made by wow.export\n' + [...used_shaders].map(m => 'newmtl ' + m + '\nKd 1 1 1\n').join('\n'));
 			result = { model, mins, maxs, triangles, flipped: flip };
 		} catch (e) {
 			this.issue('model not converted: ' + path.relative(this.dir, file) + ' (' + e.message + ')');
@@ -404,6 +408,7 @@ class JAMapBuilder {
 		};
 
 		const ents = [];
+		let terrain_top = -Infinity;
 		const stats = { tiles: 0, terrainTriangles: 0, wmo: 0, m2: 0, uniqueModels: 0, skipped: {} };
 		const skip = (why) => stats.skipped[why] = (stats.skipped[why] ?? 0) + 1;
 
@@ -415,6 +420,7 @@ class JAMapBuilder {
 
 			grow(m.mins);
 			grow(m.maxs);
+			terrain_top = Math.max(terrain_top, m.maxs[2]);
 			stats.tiles++;
 			stats.terrainTriangles += m.triangles;
 			ents.push('{\n"classname" "misc_model"\n"model" "' + m.model + '"\n"origin" "0 0 0"\n"spawnflags" "2"\n}\n');
@@ -507,7 +513,7 @@ class JAMapBuilder {
 		];
 
 		// player starts: above the highest ground near the middle
-		const start_z = maxs[2] + 96;
+		const start_z = terrain_top + 96;
 		const starts = [[0, 0], [128, 0], [-128, 0], [0, 128], [0, -128]].map(([x, y], i) =>
 			'{\n"classname" "' + (i === 0 ? 'info_player_start' : 'info_player_deathmatch') + '"\n"origin" "' + x + ' ' + y + ' ' + fmt(start_z) + '"\n}\n');
 

@@ -33,7 +33,9 @@ const MAX_BONES_NICJK = 256;
 
 // conversion of a vector from the loader's Y-up space into game space (rows)
 const AXES_DEFAULT = [1, 0, 0, 0, 0, -1, 0, 1, 0]; // WoW x forward, y left, z up = the game's axes
-const AXES_WEAPON = [0, -1, 0, 0, 0, -1, 1, 0, 0]; // a weapon's length (WoW +x) becomes the hilt's +z
+// a weapon's length (WoW +x) becomes the hilt's +z; WoW's up becomes the hilt's +x, which is
+// the side that faces up when the weapon is held out (checked in game against the model viewer)
+const AXES_WEAPON = [0, 1, 0, 0, 0, 1, 1, 0, 0];
 
 // WoW animation id -> the game's animation names that play it
 const ANIMATION_MAP = {
@@ -177,6 +179,13 @@ class JAExporter {
 		return 'static';
 	}
 
+	/**
+	 * Characters left for a file name inside the model folder (game paths hold 63).
+	 */
+	name_room() {
+		return Math.max(6, 62 - this.model_dir.length - 1);
+	}
+
 	async write_file(rel, data) {
 		const full = path.join(this.root, rel);
 		await fsp.mkdir(path.dirname(full), { recursive: true });
@@ -216,9 +225,10 @@ class JAExporter {
 		let game_path = null;
 		try {
 			const file_name = listfile.getByID(file_data_id);
-			let base = slug(file_name ? path.basename(file_name, '.blp') : 'tex_' + file_data_id, 30);
+			const room = this.name_room();
+			let base = slug(file_name ? path.basename(file_name, '.blp') : 'tex_' + file_data_id, room);
 			while ([...this.texture_paths.values()].flat().includes(this.model_dir + '/' + base))
-				base = base.slice(0, 26) + '_' + this.texture_paths.size;
+				base = base.slice(0, room - 4) + '_' + this.texture_paths.size;
 
 			game_path = this.model_dir + '/' + base;
 			const full = path.join(this.root, game_path + '.png');
@@ -248,7 +258,7 @@ class JAExporter {
 		let paths = null;
 		try {
 			const file_name = listfile.getByID(file_data_id);
-			const base = slug(file_name ? path.basename(file_name, '.blp') : 'tex_' + file_data_id, 24);
+			const base = slug(file_name ? path.basename(file_name, '.blp') : 'tex_' + file_data_id, this.name_room() - 5);
 			const blp = new BLPFile(await core.view.casc.getFile(file_data_id));
 			const pixels = blp.toUInt8Array(0, 0b1111);
 			const cw = Math.floor(blp.width / cols), ch = Math.floor(blp.height / rows);
@@ -329,9 +339,9 @@ class JAExporter {
 			const material = m2.materials?.[unit.materialIndex] ?? { flags: 0, blendingMode: 0 };
 			two_sided = two_sided || (material.flags & 0x4) !== 0;
 
+			// several textures in one draw are combined by a WoW pixel shader; the game's
+			// stages cannot do that, so the base texture is kept and a reflection layer is added on top
 			const count = Math.max(1, unit.textureCount);
-			if (count > 1)
-				this.issue('mesh section ' + section_index + ': ' + count + ' textures combined in one draw; each becomes its own shader stage');
 
 			for (let t = 0; t < count; t++) {
 				const tex_index = m2.textureCombos[unit.textureComboIndex + t];
@@ -351,12 +361,24 @@ class JAExporter {
 				if (uv_set === 1)
 					this.issue('mesh section ' + section_index + ': a layer uses the second UV set; the game has one UV set, the first is used');
 
+				const env = uv_set === 0xFFFF || uv_set === -1;
+				if (t > 0 && !env) {
+					this.issue('mesh section ' + section_index + ': texture ' + path.posix.basename(map) + ' is mixed in by a WoW pixel shader (shader id ' + unit.shaderID + '); not converted');
+					continue;
+				}
+
 				// only the first stage of a surface may be opaque
 				let blend = material.blendingMode;
 				if (stages.length > 0 && blend < 2)
 					blend = 2;
 
-				stages.push({ map, blend, unlit: (material.flags & 0x1) !== 0, scroll, env: uv_set === 0xFFFF || uv_set === -1 });
+				if (t > 0) {
+					// reflection: a faint added layer
+					stages.push({ map, blend: 4, unlit: true, scroll, env: true, alpha: 0.35 });
+					continue;
+				}
+
+				stages.push({ map, blend, unlit: (material.flags & 0x1) !== 0, scroll, env });
 			}
 		}
 
@@ -366,7 +388,7 @@ class JAExporter {
 		const key = JSON.stringify([stages, two_sided]);
 		let name = this.shader_keys.get(key);
 		if (name === undefined) {
-			const base = path.posix.basename(stages[0].map).slice(0, 22);
+			const base = path.posix.basename(stages[0].map).slice(0, this.name_room() - 4);
 			name = this.model_dir + '/' + base + '_s' + this.shader_keys.size;
 			this.shader_keys.set(key, name);
 			this.shaders.push({ name, stages, two_sided });
@@ -400,13 +422,16 @@ class JAExporter {
 				else
 					out.push('\t\trgbGen ' + (this.kind === 'static' ? 'vertex' : 'lightingDiffuse'));
 
+				if (st.alpha !== undefined)
+					out.push('\t\talphaGen const ' + st.alpha);
+
 				if (st.env)
 					out.push('\t\ttcGen environment');
 
 				if (st.scroll)
 					out.push('\t\ttcMod scroll ' + st.scroll[0].toFixed(4) + ' ' + st.scroll[1].toFixed(4));
 
-				if (st.blend >= 3 && st.blend !== 5 && st.blend !== 6)
+				if (st.blend >= 3 && st.blend !== 5 && st.blend !== 6 && st.alpha === undefined)
 					out.push('\t\tglow');
 
 				out.push('\t}');
@@ -745,7 +770,7 @@ class JAExporter {
 		const skel = this.skel;
 
 		this.root = root;
-		this.name = slug(opts.name ?? path.basename(opts.fileName ?? 'model', '.m2'));
+		this.name = slug(opts.name ?? path.basename(opts.fileName ?? 'model', '.m2'), 22);
 		this.kind = opts.kind && opts.kind !== 'auto' ? opts.kind : JAExporter.detect_kind(opts.fileName, m2);
 		this.scale = opts.scale ?? 30;
 		this.axes = this.kind === 'weapon' ? AXES_WEAPON : AXES_DEFAULT;
