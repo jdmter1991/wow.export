@@ -284,6 +284,39 @@ class JAExporter {
 	}
 
 	/**
+	 * Average colour ([r, g, b], 0..1) of a texture, weighted by its alpha; null when it cannot be read.
+	 */
+	async texture_mean(file_data_id) {
+		if (typeof file_data_id !== 'number' || !(file_data_id > 0))
+			return null;
+
+		this.texture_means ??= new Map();
+		if (this.texture_means.has(file_data_id))
+			return this.texture_means.get(file_data_id);
+
+		let mean = null;
+		try {
+			const blp = new BLPFile(await core.view.casc.getFile(file_data_id));
+			const px = blp.toUInt8Array(0, 0b1111);
+			// per channel: the texture also gives the layer its colour (a red flame over a grey mask)
+			const sum = [0, 0, 0];
+			for (let i = 0; i < px.length; i += 4) {
+				const a = px[i + 3] / 255;
+				sum[0] += px[i] * a;
+				sum[1] += px[i + 1] * a;
+				sum[2] += px[i + 2] * a;
+			}
+
+			mean = sum.map(v => v / (px.length / 4) / 255);
+		} catch (e) {
+			mean = null;
+		}
+
+		this.texture_means.set(file_data_id, mean);
+		return mean;
+	}
+
+	/**
 	 * Cut a texture atlas into one PNG per cell; returns the game paths (row by row).
 	 */
 	async export_texture_cells(file_data_id, rows, cols) {
@@ -369,10 +402,38 @@ class JAExporter {
 			return '[nomaterial]';
 		}
 
+		// average of a track's keys (first sequence that has any): the game shader holds one value
+		const track_mean = (track, fallback) => {
+			for (const values of track?.values ?? []) {
+				if (!values || values.length === 0)
+					continue;
+
+				if (typeof values[0] === 'number')
+					return values.reduce((a, b) => a + b, 0) / values.length;
+
+				const out = [0, 0, 0];
+				for (const v of values) {
+					for (let k = 0; k < 3; k++)
+						out[k] += v[k] / values.length;
+				}
+
+				return out;
+			}
+
+			return fallback;
+		};
+
 		const stages = [];
 		let two_sided = false;
 		for (const unit of units) {
 			const material = m2.materials?.[unit.materialIndex] ?? { flags: 0, blendingMode: 0 };
+
+			// the section's colour animation tints its textures; its alpha and the texture weight fade them
+			const color_entry = unit.colorIndex !== 0xFFFF ? m2.colors?.[unit.colorIndex] : undefined;
+			const tint = color_entry ? track_mean(color_entry.color, [1, 1, 1]) : [1, 1, 1];
+			let opacity = color_entry ? Math.max(0, Math.min(1, track_mean(color_entry.alpha, 32767) / 32767)) : 1;
+			if ((color_entry?.color?.values ?? []).some(v => v?.length > 1) || (color_entry?.alpha?.values ?? []).some(v => v?.length > 1))
+				this.issue('mesh section ' + section_index + ': its colour is animated in WoW; the average is used');
 			two_sided = two_sided || (material.flags & 0x4) !== 0;
 
 			// several textures in one draw are combined by a WoW pixel shader; the game's
@@ -399,7 +460,18 @@ class JAExporter {
 
 				const env = uv_set === 0xFFFF || uv_set === -1;
 				if (t > 0 && !env) {
-					this.issue('mesh section ' + section_index + ': texture ' + path.posix.basename(map) + ' is mixed in by a WoW pixel shader (shader id ' + unit.shaderID + '); not converted');
+					// WoW multiplies the layer before it by this texture (usually a scrolling noise that
+					// makes a glow flicker). The game cannot multiply two textures inside one added layer,
+					// so the layer is dimmed by the texture's average brightness instead.
+					const mean = await this.texture_mean(file_data_id);
+					const last = stages[stages.length - 1];
+					if (last && mean !== null && last.blend >= 3) {
+						last.dim = (last.dim ?? [1, 1, 1]).map((v, k) => v * mean[k]);
+						this.issue('mesh section ' + section_index + ': texture ' + path.posix.basename(map) + ' is multiplied in by a WoW pixel shader (shader id ' + unit.shaderID + '); the layer is tinted by its average colour (' + mean.map(v => v.toFixed(2)).join(' ') + ') instead, its movement is lost');
+					} else {
+						this.issue('mesh section ' + section_index + ': texture ' + path.posix.basename(map) + ' is mixed in by a WoW pixel shader (shader id ' + unit.shaderID + '); not converted');
+					}
+
 					continue;
 				}
 
@@ -414,7 +486,11 @@ class JAExporter {
 					continue;
 				}
 
-				stages.push({ map, blend, unlit: (material.flags & 0x1) !== 0, scroll, env });
+				const weight_index = m2.transparencyLookup?.[unit.textureWeightComboIndex + t];
+				const weight_track = weight_index !== undefined && weight_index !== 0xFFFF ? m2.textureWeights?.[weight_index] : undefined;
+				const weight = weight_track ? Math.max(0, Math.min(1, track_mean(weight_track, 32767) / 32767)) : 1;
+
+				stages.push({ map, blend, unlit: (material.flags & 0x1) !== 0, scroll, env, tint, opacity: opacity * weight });
 			}
 		}
 
@@ -453,7 +529,15 @@ class JAExporter {
 				}
 
 				// light added to the scene is not lit itself
-				if (st.unlit || st.blend >= 3)
+				// one constant colour for layers of light: tint x (fade, for added light) x dimming
+				const added = st.blend >= 3;
+				const fade = added ? (st.opacity ?? 1) : 1;
+				const dim = st.dim ?? [1, 1, 1];
+				const rgb = (st.tint ?? [1, 1, 1]).map((c, i) => Math.max(0, Math.min(1, c * fade * dim[i])));
+				const plain = rgb.every(c => c > 0.99);
+				if ((added || st.unlit) && !plain)
+					out.push('\t\trgbGen const ( ' + rgb.map(c => c.toFixed(3)).join(' ') + ' )');
+				else if (st.unlit || added)
 					out.push('\t\trgbGen identity');
 				else
 					out.push('\t\trgbGen ' + (this.kind === 'static' ? 'vertex' : 'lightingDiffuse'));
@@ -1020,6 +1104,7 @@ class JAExporter {
 			resolve_texture: (i) => this.resolve_texture(i),
 			export_texture: (id) => this.export_texture(id),
 			export_texture_cells: (id, rows, cols) => this.export_texture_cells(id, rows, cols),
+			texture_mean: (id) => this.texture_mean(id),
 			origin: this.kind === 'weapon' ? [0, 0, this.saber.bladeStart] : [0, 0, 0],
 			bolt: this.kind === 'weapon' ? '*blade1' : null,
 			bloom: core.view.config.jaEffectsBloom === true,
@@ -1057,6 +1142,7 @@ class JAExporter {
 				resolve_texture: (i) => this.resolve_texture(i),
 				export_texture: (id) => this.export_texture(id),
 				export_texture_cells: (id, rows, cols) => this.export_texture_cells(id, rows, cols),
+				texture_mean: (id) => this.texture_mean(id),
 				origin: off.map(v => -v),
 				bolt: attachment ? '*att_' + eq.attachmentId : null,
 				bloom: core.view.config.jaEffectsBloom === true,

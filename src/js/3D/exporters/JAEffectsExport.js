@@ -183,6 +183,7 @@ const convert_effects = async (m2, ctx) => {
 	const origin = ctx.origin ?? [0, 0, 0];
 
 	const prims = [];
+	const layer_gains = {};
 	for (const p of data.particles) {
 		const label = 'particle emitter ' + p.index;
 		const skip = (why) => {
@@ -238,8 +239,20 @@ const convert_effects = async (m2, ctx) => {
 			continue;
 		}
 
-		if (p.multiTexture)
-			notes.push('three scrolling texture layers in WoW; the first layer only');
+		// multi-texture emitters multiply two or three scrolling layers; the game draws the first,
+		// so its light is scaled by what the other layers do on average
+		let layer_gain = 1;
+		if (p.multiTexture) {
+			const three = (p.flags & 0x40000000) !== 0;
+			const scale_up = (p.flags & 0x20000000) !== 0 ? 4 : 2;
+			const m2 = ctx.texture_mean ? await ctx.texture_mean(ctx.resolve_texture(p.textures[1])) : null;
+			const m3 = three && ctx.texture_mean ? await ctx.texture_mean(ctx.resolve_texture(p.textures[2])) : null;
+			const lum = (c) => (c ? (c[0] + c[1] + c[2]) / 3 : 0.5);
+			layer_gain = Math.min(1, lum(m2) * (three ? lum(m3) : 1) * scale_up);
+			notes.push('three scrolling texture layers in WoW; the first layer is drawn, at ' + layer_gain.toFixed(2) + ' of its brightness (the average of the others)');
+		}
+
+		layer_gains[p.index] = layer_gain;
 
 		// which cells does a particle show
 		const cell_values = (p.headCellTrack?.values ?? [0]).map(v => Math.max(0, Math.min(cells - 1, Math.round(v))));
@@ -380,7 +393,7 @@ const convert_effects = async (m2, ctx) => {
 		const color_mult = p.colorMult ?? 1, alpha_mult = p.alphaMult ?? 1;
 		// the game draws effect colours at twice their value (its overbright range), so they are halved here;
 		// checked in game against the model viewer with the orb of Varian's sword
-		const to_rgb = v => v.map(c => Math.min(1, c / 255 * color_mult * COLOR_SCALE));
+		const to_rgb = v => v.map(c => Math.min(1, c / 255 * color_mult * COLOR_SCALE * layer_gain));
 		const to_alpha = v => Math.min(1, v * alpha_mult);
 		const to_size = v => v[0] * scale;
 		const fmt_rgb = v => v.map(num).join(' ');
@@ -538,6 +551,7 @@ const convert_effects = async (m2, ctx) => {
 				result.shaders.push(sprite_shader(name, [map], p.blendingType, 0, false, false));
 		}
 
+		full.layerGains = full.particles.map(p => layer_gains[p.index] ?? 1);
 		full.format = 'wow.export/effects-ja';
 		full.game = {
 			scale,
@@ -611,7 +625,7 @@ const m2fx_text = (parts) => {
 			out.push('\t\tpos ' + p.position.map(f).join(' '));
 			out.push('\t\tvary ' + [p.lifespanVary, p.emissionRateVary, p.scaleVary[0], p.scaleVary[1]].map(f).join(' '));
 			out.push('\t\tspin ' + [p.baseSpin, p.baseSpinVary, p.spin, p.spinVary].map(f).join(' '));
-			out.push('\t\tmisc ' + [p.drag, p.tailLength, p.colorMult ?? 1, p.alphaMult ?? 1, p.compressedGravity ? 1 : 0, p.zSourceOverride ?? -1].map(f).join(' '));
+			out.push('\t\tmisc ' + [p.drag, p.tailLength, (p.colorMult ?? 1) * (part.layerGains?.[pi] ?? 1), p.alphaMult ?? 1, p.compressedGravity ? 1 : 0, p.zSourceOverride ?? -1].map(f).join(' '));
 
 			const curve = (name, track, width) => {
 				const n = Math.min(track?.times?.length ?? 0, track?.values?.length ?? 0);
