@@ -1739,6 +1739,10 @@ class M2RendererGL {
 			// apply blend mode
 			ctx.apply_blend_mode(dc.blend_mode);
 
+			// additive surfaces: premultiplied in the fragment shader, and they add opacity on the transparent canvas
+			if (dc.blend_mode === 3 || dc.blend_mode === 10)
+				ctx.set_blend_func_separate(gl.ONE, gl.ONE, gl.ONE, gl.ONE);
+
 			// culling based on flags
 			if (dc.flags & 0x04) {
 				ctx.set_cull_face(false);

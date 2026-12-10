@@ -351,4 +351,14 @@ void main() {
 	// lit_color += specular;
 
 	frag_color = vec4(lit_color, final_opacity);
+
+	// Additive surfaces (ADD 3, NO_ALPHA_ADD 10) are drawn with a (ONE, ONE) blend for colour and alpha,
+	// premultiplied here. The preview canvas is transparent, so the glow also has to add opacity, or a
+	// glow in front of empty space (an orb in a hole of the model) would not show at all.
+	if (u_blend_mode == 3) {
+		vec3 rgb = lit_color * final_opacity;
+		frag_color = vec4(rgb, min(1.0, max(rgb.r, max(rgb.g, rgb.b))));
+	} else if (u_blend_mode == 10) {
+		frag_color = vec4(lit_color, min(1.0, max(lit_color.r, max(lit_color.g, lit_color.b))));
+	}
 }
