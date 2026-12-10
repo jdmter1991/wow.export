@@ -694,6 +694,18 @@ const m2fx_text = (parts, anim = null) => {
 		const loops = part.globalSequences ?? [];
 		out.push('\tloops ' + loops.length + (loops.length ? ' ' + loops.join(' ') : ''));
 
+		// sections WoW turns to face the camera: centre in the game model, corners on the screen (left, up)
+		for (const bb of part.billboards ?? []) {
+			out.push('\tbillboard', '\t{');
+			out.push('\t\tshader "' + bb.shader + '"');
+			out.push('\t\tcenter ' + bb.center.map(f).join(' '));
+			out.push('\t\tverts ' + bb.verts.length + ' ' + bb.verts.map(v => v.map(f).join(' ')).join('  '));
+			out.push('\t\ttris ' + (bb.indices.length / 3) + ' ' + bb.indices.join(' '));
+			if (bb.scale)
+				out.push('\t\tscale ' + bb.scale.gs + ' ' + bb.scale.interp + ' ' + bb.scale.times.length + ' ' + bb.scale.times.map((t, i) => f(t) + ' ' + f(bb.scale.values[i])).join(' '));
+			out.push('\t}');
+		}
+
 		part.particles.forEach((p, pi) => {
 			const shader = part.exactShaders?.[pi];
 			if (!shader)

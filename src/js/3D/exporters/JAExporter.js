@@ -1150,6 +1150,53 @@ class JAExporter {
 	}
 
 	/**
+	 * A mesh section whose vertices all hang on one billboard bone (bone flag 0x8): its centre (the bone's pivot,
+	 * game units), its corners as offsets on the screen (left, up; game units) with uvs, its triangles and the
+	 * bone's scale track. Null for any other section.
+	 */
+	billboard_of(m) {
+		const m2 = this.src.m2;
+		const mesh = m.mesh;
+		const n = mesh.positions.length / 3;
+		if (n === 0 || !mesh.boneIndices)
+			return null;
+
+		const bone = mesh.boneIndices[0] - this.bone_offset;
+		for (let i = 0; i < n; i++) {
+			for (let k = 0; k < 4; k++) {
+				const w = mesh.boneWeights[i * 4 + k];
+				if (w > 0.001 && mesh.boneIndices[i * 4 + k] - this.bone_offset !== bone && (m2.bones[mesh.boneIndices[i * 4 + k] - this.bone_offset]?.flags & 0x8) === 0)
+					return null;
+			}
+		}
+
+		const b = m2.bones[bone];
+		if (!b || (b.flags & 0x8) === 0)
+			return null;
+
+		// the pivot in game units, and the corners back in the loader's space around it
+		const axes = this.axes, scale = this.scale;
+		const c = mul_axes(axes, b.pivot[0], b.pivot[1], b.pivot[2]).map(v => v * scale);
+		c[2] += this.weapon_shift ?? 0;
+		const inv = (g) => [axes[0] * g[0] + axes[3] * g[1] + axes[6] * g[2], axes[1] * g[0] + axes[4] * g[1] + axes[7] * g[2], axes[2] * g[0] + axes[5] * g[1] + axes[8] * g[2]];
+		const verts = [];
+		for (let i = 0; i < n; i++) {
+			const d = inv([mesh.positions[i * 3] - c[0], mesh.positions[i * 3 + 1] - c[1], mesh.positions[i * 3 + 2] + (this.weapon_shift ?? 0) - c[2]]);
+			// WoW: the bone's local y is screen up, its local z screen left (in the loader's space)
+			verts.push([d[2], d[1], mesh.uvs[i * 2], mesh.uvs[i * 2 + 1]]);
+		}
+
+		// the bone's scale over time (uniform): first track that has keys
+		let track = null;
+		const st = b.scale;
+		const k = st?.timestamps?.findIndex(t => t && t.length > 0) ?? -1;
+		if (k >= 0)
+			track = { gs: st.globalSeq === 0xFFFF ? -1 : st.globalSeq, interp: st.interpolation ?? 1, times: Array.from(st.timestamps[k]), values: st.values[k].map(v => +v[0]) };
+
+		return { shader: m.shader, center: c, verts, indices: Array.from(mesh.indices), scale: track, section: m.section };
+	}
+
+	/**
 	 * Place and axes of an emitter in the game model: { pos: [3] game units, axes: [x, y, z] }.
 	 * @param {number[]} position emitter position, WoW axes (yards)
 	 * @param {number} bone
@@ -1420,6 +1467,21 @@ class JAExporter {
 		} else if (this.kind === 'weapon') {
 			const surfaces = [];
 			let min_z = Infinity, max_z = -Infinity;
+
+			// Sections that hang only on billboard bones (WoW turns them to face the camera, like Thunderfury's
+			// orb) are not part of the model: the NicJK emitter module draws them facing the camera.
+			this.weapon_billboards = [];
+			for (let mi = meshes.length - 1; mi >= 0; mi--) {
+				const bb = this.billboard_of(meshes[mi]);
+				if (bb) {
+					this.weapon_billboards.push(bb);
+					meshes.splice(mi, 1);
+				}
+			}
+
+			if (this.weapon_billboards.length > 0)
+				this.issue(this.weapon_billboards.length + ' section(s) face the camera in WoW (billboard bones); the NicJK emitter module draws them, the original game does not show them');
+
 			if (this.weapon_staff) {
 				// the middle of the shaft goes to the hand
 				let lo = Infinity, hi = -Infinity;
@@ -1598,6 +1660,19 @@ class JAExporter {
 		const native_parts = [];
 		if (effects.native)
 			native_parts.push(effects.native);
+
+		// camera-facing sections of a weapon ride on its effect part (one is made if the weapon has no emitters)
+		if (this.weapon_billboards?.length) {
+			if (native_parts.length === 0) {
+				native_parts.push({
+					particles: [], ribbons: [], exactShaders: [], frames: [],
+					globalSequences: Array.from(m2.globalLoops ?? []),
+					game: { scale: this.scale, axes: this.axes, origin: [0, 0, this.saber.bladeStart], bolt: '*blade1', kind: this.kind, vanillaEffect: null }
+				});
+			}
+
+			native_parts[0].billboards = this.weapon_billboards;
+		}
 
 		this.native_parts = native_parts;
 
