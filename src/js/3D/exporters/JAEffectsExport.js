@@ -21,6 +21,7 @@ const MAX_PRIMITIVES = 24; // per effect file
 const FRAME_INTERVAL_MS = 16; // a saber's blade effect is played once per rendered frame
 const LOOP_INTERVAL_MS = 50; // for effects played by a looping runner (fx_runner, map effects)
 const COLOR_SCALE = 0.5;
+const STEADY_LIFE_MS = 50; // life of the sprites that redraw a bone-following emitter
 
 const num = (v) => {
 	const s = (Math.round(v * 1000) / 1000).toString();
@@ -118,7 +119,7 @@ const sprite_shader = (name, maps, blend, fps) => {
 			out.push('\t\tblendFunc GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA', '\t\trgbGen vertex', '\t\talphaGen vertex');
 			break;
 		case 3:
-			out.push('\t\tblendFunc GL_ONE GL_ONE', '\t\trgbGen vertex');
+			out.push('\t\tblendFunc GL_ONE GL_ONE', '\t\trgbGen vertex', '\t\tglow');
 			break;
 		case 5:
 			out.push('\t\tblendFunc GL_DST_COLOR GL_ZERO', '\t\trgbGen vertex');
@@ -132,7 +133,8 @@ const sprite_shader = (name, maps, blend, fps) => {
 		default:
 			// the game multiplies a particle's colour by its alpha itself and leaves the vertex alpha empty,
 			// so additive sprites must not use the source alpha
-			out.push('\t\tblendFunc GL_ONE GL_ONE', '\t\trgbGen vertex');
+			// glow: the game's bloom picks the sprite up, so it shines like WoW's additive particles
+			out.push('\t\tblendFunc GL_ONE GL_ONE', '\t\trgbGen vertex', '\t\tglow');
 	}
 
 	out.push('\t}', '}', '');
@@ -382,8 +384,43 @@ const convert_effects = async (m2, ctx) => {
 		const any_lossy = curves3 && [reduce_curve(p.colorTrack, to_rgb), reduce_curve(p.alphaTrack, to_alpha, true), reduce_curve(p.scaleTrack, to_size)].some(c => c.lossy);
 		const two_phase = any_lossy && speed === 0 && !(gravity !== 0) && mid_time > 0.05 && mid_time < 0.95 && prims.length + 2 <= MAX_PRIMITIVES;
 
+		// Particles that stay on their bone in WoW (an orb on a blade). The game can only leave
+		// a saber's particles behind in the world, so such an emitter is drawn afresh every frame
+		// instead: a handful of very short-lived sprites, one group per stage of the particle's
+		// life, which together look like the emitter's steady state and never lag behind.
+		const follows_bone = (p.flags & 0x10) === 0;
+		// (also used when WoW leaves the particles in the world: a held weapon's orb has to stay on the blade)
+		const steady = is_weapon && speed === 0 && !(gravity !== 0) && curves3;
+		const sample3 = (track, age, conv) => {
+			const t = track.times, v = track.values.map(conv);
+			const lerp = (a, b, f) => (Array.isArray(a) ? a.map((x, i) => x + (b[i] - x) * f) : a + (b - a) * f);
+			if (age <= t[1])
+				return lerp(v[0], v[1], t[1] > t[0] ? (age - t[0]) / (t[1] - t[0]) : 0);
+
+			return lerp(v[1], v[2], t[2] > t[1] ? (age - t[1]) / (t[2] - t[1]) : 1);
+		};
+
 		const phases = [];
-		if (two_phase) {
+		if (steady) {
+			const live = rate * life;
+			const groups = Math.max(1, Math.min(6, Math.round(live), MAX_PRIMITIVES - prims.length));
+			for (let k = 0; k < groups; k++) {
+				const age = (k + 0.5) / groups;
+				const out = [];
+				const fixed = (value) => ({ start: value, end: value, flags: null, parm: null, lossy: false });
+				group(out, 'rgb', fixed(sample3(p.colorTrack, age, to_rgb)), fmt_rgb);
+				group(out, 'alpha', fixed(sample3(p.alphaTrack, age, to_alpha)), num);
+				group(out, 'size', fixed(sample3(p.scaleTrack, age, to_size)), num);
+				phases.push({
+					curves: out, steady: true, tag: String.fromCharCode(97 + k),
+					// sprites alive at once = count per play x life / play interval
+					count: (live / groups) * interval / STEADY_LIFE_MS,
+					rotation: (p.baseSpin + p.spin * age * life) * 180 / Math.PI
+				});
+			}
+
+			notes.push((follows_bone ? 'follows its bone' : 'kept on the weapon') + ': drawn afresh every frame as ' + groups + ' groups of short-lived sprites (brightness assumes ' + Math.round(1000 / interval) + ' frames per second)');
+		} else if (two_phase) {
 			for (const [a, b] of [[0, 1], [1, 2]]) {
 				const out = [];
 				const seg = (track, conv) => ({ start: conv(track.values[a]), end: conv(track.values[b]), flags: 'linear', parm: null, lossy: false });
@@ -424,7 +461,30 @@ const convert_effects = async (m2, ctx) => {
 			const ph = phases[i];
 			const out = lines.slice();
 			out.splice(curve_at, 0, ...ph.curves);
-			if (phases.length > 1) {
+			if (ph.steady) {
+				const set = (prefix, text) => {
+					const at = out.findIndex(l => l.startsWith(prefix));
+					if (at !== -1)
+						out[at] = text;
+
+					return at;
+				};
+
+				const drop = (prefix) => {
+					const at = out.findIndex(l => l.startsWith(prefix));
+					if (at !== -1)
+						out.splice(at, 1);
+				};
+
+				set('\tcount', '\tcount\t\t\t' + count_range(ph.count));
+				set('\tlife', '\tlife\t\t\t' + STEADY_LIFE_MS);
+				set('\torigin', '\torigin\t\t\t' + fx_pos.map(num).join(' '));
+				drop('\trotationDelta');
+				drop('\trotation');
+				drop('\tdelay');
+				out.splice(out.findIndex(l => l.startsWith('\tlife')) + 1, 0, '\trotation\t\t' + num(ph.rotation));
+				out[2] = '\tname\t\t\tp' + p.index + ph.tag;
+			} else if (phases.length > 1) {
 				// this part of the particle's life, started when the part before it ends
 				const span = ph.to - ph.from;
 				const life_line = out.findIndex(l => l.startsWith('\tlife'));

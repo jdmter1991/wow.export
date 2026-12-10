@@ -154,6 +154,11 @@ class JAExporter {
 		this.fileDataID = opts.fileDataID;
 		this.variantTextures = opts.variantTextures ?? [];
 		this.geosetMask = opts.geosetMask ?? null;
+		// texture type -> PNG data URI, for textures composed by the app (character skins)
+		this.dataTextures = opts.dataTextures ?? new Map();
+		// equipment on a character: { name, m2, renderer, textures, attachmentId, collection, boneIndices }
+		this.equipment = opts.equipment ?? [];
+		this.src = { m2, variantTextures: this.variantTextures, dataTextures: this.dataTextures, geosetMask: this.geosetMask, prefix: '' };
 		this.issues = [];
 		this.files = [];
 	}
@@ -197,17 +202,21 @@ class JAExporter {
 	 * The texture file a texture slot resolves to (replaceable slots use the chosen skin).
 	 */
 	resolve_texture(index) {
-		const tex = this.m2.textures[index];
-		const type = this.m2.textureTypes[index];
+		const src = this.src;
+		const tex = src.m2.textures[index];
+		const type = src.m2.textureTypes[index];
 		if (tex === undefined)
 			return 0;
 
 		if (type > 0) {
+			if (src.dataTextures?.has(type))
+				return 'data-' + type;
+
 			if (type >= 11 && type < 14)
-				return this.variantTextures[type - 11] ?? 0;
+				return src.variantTextures[type - 11] ?? 0;
 
 			if (type > 1 && type < 5)
-				return this.variantTextures[type - 2] ?? 0;
+				return src.variantTextures[type - 2] ?? 0;
 
 			return tex.fileDataID || 0;
 		}
@@ -216,9 +225,36 @@ class JAExporter {
 	}
 
 	/**
+	 * A texture the app composed (data URI) written as PNG; returns its game path.
+	 */
+	async export_data_texture(key) {
+		if (this.texture_paths.has(key))
+			return this.texture_paths.get(key);
+
+		let game_path = null;
+		try {
+			const uri = this.dataTextures.get(Number(key.slice(5)));
+			const game = this.model_dir + '/skin_' + key.slice(5);
+			const full = path.join(this.root, game + '.png');
+			await fsp.mkdir(path.dirname(full), { recursive: true });
+			await fsp.writeFile(full, Buffer.from(uri.replace(/^data[^,]+,/, ''), 'base64'));
+			this.files.push(game + '.png');
+			game_path = game;
+		} catch (e) {
+			this.issue('composed texture ' + key + ' not written: ' + e.message);
+		}
+
+		this.texture_paths.set(key, game_path);
+		return game_path;
+	}
+
+	/**
 	 * Write a texture as PNG into the model folder once; returns its game path without extension.
 	 */
 	async export_texture(file_data_id) {
+		if (typeof file_data_id === 'string')
+			return this.export_data_texture(file_data_id);
+
 		if (this.texture_paths.has(file_data_id))
 			return this.texture_paths.get(file_data_id);
 
@@ -296,7 +332,7 @@ class JAExporter {
 	 * Constant scroll speed (uv per second) of a texture transform, or null.
 	 */
 	texture_scroll(transform_index) {
-		const tt = this.m2.textureTransforms?.[transform_index];
+		const tt = this.src.m2.textureTransforms?.[transform_index];
 		const track = tt?.translation;
 		if (!track?.timestamps)
 			return null;
@@ -326,7 +362,7 @@ class JAExporter {
 	 * Shader for the texture layers of one mesh section. Returns its name.
 	 */
 	async shader_for(skin, section_index) {
-		const m2 = this.m2;
+		const m2 = this.src.m2;
 		const units = skin.textureUnits.filter(u => u.skinSectionIndex === section_index);
 		if (units.length === 0) {
 			this.issue('mesh section ' + section_index + ' has no texture unit: drawn with the default shader');
@@ -346,8 +382,8 @@ class JAExporter {
 			for (let t = 0; t < count; t++) {
 				const tex_index = m2.textureCombos[unit.textureComboIndex + t];
 				const file_data_id = this.resolve_texture(tex_index);
-				if (!(file_data_id > 0)) {
-					this.issue('mesh section ' + section_index + ': texture slot ' + tex_index + ' (type ' + m2.textureTypes[tex_index] + ') has no file');
+				if (!(file_data_id > 0) && typeof file_data_id !== 'string') {
+					this.issue((this.src.prefix || '') + 'mesh section ' + section_index + ': texture slot ' + tex_index + ' (type ' + m2.textureTypes[tex_index] + ') has no file');
 					continue;
 				}
 
@@ -447,14 +483,17 @@ class JAExporter {
 	 * Collect the visible mesh sections in game space.
 	 */
 	async gather_meshes(skin) {
-		const m2 = this.m2;
+		const src = this.src;
+		const m2 = src.m2;
 		const axes = this.axes, scale = this.scale;
 		const count = m2.vertices.length / 3;
+		const off = src.offset ?? [0, 0, 0]; // where an attached model sits, in the loader's space
+		const bone_indices = src.boneIndices ?? m2.boneIndices;
 
 		const positions = new Float32Array(count * 3);
 		const normals = new Float32Array(count * 3);
 		for (let i = 0; i < count; i++) {
-			const p = mul_axes(axes, m2.vertices[i * 3], m2.vertices[i * 3 + 1], m2.vertices[i * 3 + 2]);
+			const p = mul_axes(axes, m2.vertices[i * 3] + off[0], m2.vertices[i * 3 + 1] + off[1], m2.vertices[i * 3 + 2] + off[2]);
 			const n = mul_axes(axes, m2.normals[i * 3], m2.normals[i * 3 + 1], m2.normals[i * 3 + 2]);
 			const len = Math.hypot(n[0], n[1], n[2]) || 1;
 			for (let k = 0; k < 3; k++) {
@@ -480,7 +519,10 @@ class JAExporter {
 		const meshes = [];
 		const used_names = new Set();
 		for (let mI = 0; mI < skin.subMeshes.length; mI++) {
-			if (this.geosetMask && !this.geosetMask[mI]?.checked)
+			if (src.geosetMask && !src.geosetMask[mI]?.checked)
+				continue;
+
+			if (src.visible && !src.visible(mI))
 				continue;
 
 			const sub = skin.subMeshes[mI];
@@ -527,15 +569,22 @@ class JAExporter {
 
 				mesh.uvs[dst * 2] = m2.uv[src * 2];
 				mesh.uvs[dst * 2 + 1] = m2.uv[src * 2 + 1];
+				if (this.src.rigidBone !== undefined) {
+					// an attached model moves with one bone of the character
+					mesh.boneIndices[dst * 4] = this.src.rigidBone + this.bone_offset;
+					mesh.boneWeights[dst * 4] = 1;
+					continue;
+				}
+
 				for (let k = 0; k < 4; k++) {
 					// +1: bone 0 of the exported skeleton is the added root
-					mesh.boneIndices[dst * 4 + k] = m2.boneIndices[src * 4 + k] + this.bone_offset;
+					mesh.boneIndices[dst * 4 + k] = bone_indices[src * 4 + k] + this.bone_offset;
 					mesh.boneWeights[dst * 4 + k] = m2.boneWeights[src * 4 + k] / 255;
 				}
 			}
 
 			const shader = await this.shader_for(skin, mI);
-			let base = slug(GeosetMapper.getGeosetName(mI, sub.submeshID), 40);
+			let base = slug((this.src.prefix || '') + GeosetMapper.getGeosetName(mI, sub.submeshID), 40);
 			while (used_names.has(base))
 				base = base.slice(0, 36) + '_' + mI;
 
@@ -710,8 +759,11 @@ class JAExporter {
 
 		const frames = new Float32Array(total * num_bones * 12);
 		const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+		// the added root never moves; it only lowers the model, because the game puts a
+		// character's origin 24 units above the floor while a WoW model stands on its origin
+		const root = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -24];
 		for (let f = 0; f < total; f++)
-			frames.set(identity, f * num_bones * 12); // the added root never moves
+			frames.set(root, f * num_bones * 12);
 
 		for (let b = 1; b < num_bones; b++)
 			frames.set(identity, b * 12);
@@ -795,6 +847,58 @@ class JAExporter {
 		const meshes = await this.gather_meshes(skin);
 		if (meshes.length === 0)
 			throw new Error('The model has no visible mesh sections');
+
+		// equipment worn by a character: skinned pieces share its bones, attached pieces ride on one bone
+		const main_src = this.src;
+		this.equipment_effects = [];
+		this.equipment_report = [];
+		for (const eq of this.equipment) {
+			try {
+				await eq.m2.load();
+				const eq_skin = await eq.m2.getSkin(0);
+				const src = {
+					m2: eq.m2,
+					variantTextures: eq.textures ?? [],
+					dataTextures: null,
+					geosetMask: null,
+					prefix: slug(eq.name, 14) + '_',
+					visible: eq.renderer?.draw_calls ? (mI) => eq.renderer.draw_calls[mI]?.visible !== false : null
+				};
+
+				let attachment = null;
+				if (eq.collection) {
+					src.boneIndices = eq.boneIndices ?? eq.m2.boneIndices;
+				} else {
+					attachment = skel.getAttachmentById?.(eq.attachmentId) ?? m2.getAttachmentById?.(eq.attachmentId) ?? null;
+					if (!attachment) {
+						this.issue(eq.name + ': the character has no attachment point ' + eq.attachmentId + '; the piece was left out');
+						continue;
+					}
+
+					src.rigidBone = attachment.bone;
+					src.offset = [attachment.position[0], attachment.position[2], -attachment.position[1]];
+				}
+
+				this.src = src;
+				const eq_meshes = await this.gather_meshes(eq_skin);
+				for (const m of eq_meshes) {
+					let n = m.name;
+					while (meshes.some(x => x.name === n))
+						n = n.slice(0, 36) + '_' + meshes.length;
+
+					m.name = n;
+					meshes.push(m);
+				}
+
+				this.equipment_report.push({ piece: eq.name, model: eq.m2.name, sections: eq_meshes.length, bolt: attachment ? '*att_' + eq.attachmentId : 'skinned' });
+				if (eq.m2.effects && (eq.m2.effects.particles.length > 0 || eq.m2.effects.ribbons.length > 0))
+					this.equipment_effects.push({ eq, src, attachment });
+			} catch (e) {
+				this.issue(eq.name + ' not exported: ' + e.message);
+			} finally {
+				this.src = main_src;
+			}
+		}
 
 		const result = { kind: this.kind, name: this.name };
 
@@ -927,6 +1031,35 @@ class JAExporter {
 			this.fx_shaders = (this.fx_shaders ?? []).concat(sh);
 
 		result.effects = effects.summary;
+
+		// effects of worn equipment: one effect file per piece, to be played at its bolt
+		result.equipment = this.equipment_report;
+		result.equipmentEffects = [];
+		for (const { eq, src, attachment } of this.equipment_effects ?? []) {
+			this.src = src;
+			const off = attachment ? mul_axes(this.axes, attachment.position[0], attachment.position[2], -attachment.position[1]).map(v => v * this.scale) : [0, 0, 0];
+			const eq_fx = await convert_effects(eq.m2, {
+				name: (this.name.slice(0, 12) + '_' + slug(eq.name, 14)),
+				kind: this.kind,
+				axes: this.axes,
+				scale: this.scale,
+				resolve_texture: (i) => this.resolve_texture(i),
+				export_texture: (id) => this.export_texture(id),
+				export_texture_cells: (id, rows, cols) => this.export_texture_cells(id, rows, cols),
+				origin: off.map(v => -v),
+				issue: (t) => this.issue(eq.name + ': ' + t)
+			});
+
+			this.src = main_src;
+			for (const f of eq_fx.files)
+				await this.write_file(f.path, f.data);
+
+			this.fx_shaders = (this.fx_shaders ?? []).concat(eq_fx.shaders);
+			if (eq_fx.summary.effect) {
+				result.equipmentEffects.push({ piece: eq.name, effect: eq_fx.summary.effect, bolt: attachment ? '*att_' + eq.attachmentId : null, playEveryMs: eq_fx.summary.playEveryMs, converted: eq_fx.summary.converted, skipped: eq_fx.summary.skipped.length });
+				this.issue(eq.name + ': its effect ' + eq_fx.summary.effect + ' is written, but the original game cannot attach a looping effect to a model part; it is not shown until an engine extension plays it');
+			}
+		}
 
 		if (this.kind === 'weapon') {
 			const s = this.saber;

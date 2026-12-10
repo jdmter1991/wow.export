@@ -1980,7 +1980,43 @@ const export_char_model = async (core) => {
 	const file_name = listfile.getByID(file_data_id);
 
 	try {
-		if (format === 'OBJ' || format === 'STL') {
+		if (format === 'JA') {
+			// Jedi Academy: the dressed character as a skinned model on its own skeleton
+			const JAExporter = require('../3D/exporters/JAExporter');
+			const M2Loader = require('../3D/loaders/M2Loader');
+			const { get_slot_name } = require('../wow/EquipmentSlots');
+
+			const data = await core.view.casc.getFile(file_data_id);
+			const data_textures = new Map();
+			for (const [chr_model_texture_target, chr_material] of chr_materials)
+				data_textures.set(chr_model_texture_target, chr_material.getURI());
+
+			const char_exporter = new CharacterExporter(active_renderer, equipment_model_renderers, collection_model_renderers, skinned_model_renderers);
+			const char_info = get_current_race_gender(core);
+			const equipment = [];
+			if (char_exporter.has_equipment()) {
+				let n = 0;
+				for (const geom of char_exporter.get_equipment_geometry(false)) {
+					const display = DBItemModels.getItemDisplay(geom.item_id, char_info?.raceID, char_info?.genderIndex, geom.modifier_id);
+					equipment.push({
+						name: (get_slot_name(geom.slot_id) || 'slot' + geom.slot_id) + (n++),
+						m2: geom.renderer.m2,
+						renderer: geom.renderer,
+						textures: display?.textures || [],
+						attachmentId: geom.attachment_id,
+						collection: geom.is_collection_style,
+						boneIndices: geom.boneIndices
+					});
+				}
+			}
+
+			const ja_root = ExportHelper.getExportPath(ExportHelper.replaceExtension(file_name, '')) + '_ja';
+			const ja = new JAExporter(new M2Loader(data), { fileDataID: file_data_id, geosetMask: core.view.chrCustGeosets, dataTextures: data_textures, equipment });
+			const ja_result = await ja.export(ja_root, { fileName: file_name, kind: 'skeletal', scale: core.view.config.jaExportScale, name: core.view.config.jaCharacterName || undefined });
+			core.view.jaExportLast = ja_result;
+			await export_paths?.writeLine('M2_JA:' + ja_root);
+			helper.mark(ExportHelper.getRelativeExport(ja_root), true);
+		} else if (format === 'OBJ' || format === 'STL') {
 			if (!active_renderer || !active_renderer.m2) {
 				core.setToast('error', 'no character model loaded to export', null, -1);
 				export_paths?.close();

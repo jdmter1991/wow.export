@@ -377,6 +377,7 @@ const makeNewView = () => {
 			{ label: 'Export GLB', value: 'GLB' },
 			{ label: 'Export OBJ (Posed)', value: 'OBJ' },
 			{ label: 'Export STL (Posed)', value: 'STL' },
+			{ label: 'Export Jedi Academy', value: 'JA' },
 			{ label: 'Export PNG (3D Preview)', value: 'PNG' },
 			{ label: 'Copy to Clipboard (3D Preview)', value: 'CLIPBOARD' },
 		],
