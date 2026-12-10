@@ -182,6 +182,25 @@ const convert_effects = async (m2, ctx) => {
 	const to_fx = (v) => (is_weapon ? [-v[2], -v[1], v[0]] : v);
 	const origin = ctx.origin ?? [0, 0, 0];
 
+	// The texture a sprite of this emitter is drawn with. Multi-texture emitters get the product of
+	// their layers (at rest; the scrolling of layers 2 and 3 is lost), added sprites get the
+	// texture's alpha multiplied into its colour.
+	const sprite_texture = async (p) => {
+		const ids = [ctx.resolve_texture(p.textures[0])];
+		const opts = { premultiply: p.blendingType === 3 || p.blendingType === 4 };
+		if (p.multiTexture) {
+			ids.push(ctx.resolve_texture(p.textures[1]), ctx.resolve_texture(p.textures[2]));
+			opts.scales = [p.multiTextureScale?.[0] || 1, p.multiTextureScale?.[1] || 1];
+			opts.colors = (p.flags & 0x40000000) !== 0 ? 3 : 2;
+			opts.gain = (p.flags & 0x20000000) !== 0 ? 4 : 2;
+		}
+
+		if (ids.some(id => !(id > 0)))
+			return null;
+
+		return ctx.export_sprite_texture(ids, opts);
+	};
+
 	const prims = [];
 	const layer_gains = {};
 	for (const p of data.particles) {
@@ -226,8 +245,12 @@ const convert_effects = async (m2, ctx) => {
 		}
 
 		const cells = Math.max(1, p.textureRows) * Math.max(1, p.textureCols);
+		const additive = p.blendingType === 3 || p.blendingType === 4;
 		let maps;
-		if (cells > 1) {
+		if (cells === 1 && ctx.export_sprite_texture && (p.multiTexture || p.blendingType === 4)) {
+			const sprite = await sprite_texture(p);
+			maps = sprite ? [sprite] : null;
+		} else if (cells > 1) {
 			maps = await ctx.export_texture_cells(tex_id, Math.max(1, p.textureRows), Math.max(1, p.textureCols));
 		} else {
 			const map = await ctx.export_texture(tex_id);
@@ -245,11 +268,15 @@ const convert_effects = async (m2, ctx) => {
 		if (p.multiTexture) {
 			const three = (p.flags & 0x40000000) !== 0;
 			const scale_up = (p.flags & 0x20000000) !== 0 ? 4 : 2;
-			const m2 = ctx.texture_mean ? await ctx.texture_mean(ctx.resolve_texture(p.textures[1])) : null;
-			const m3 = three && ctx.texture_mean ? await ctx.texture_mean(ctx.resolve_texture(p.textures[2])) : null;
-			const lum = (c) => (c ? (c[0] + c[1] + c[2]) / 3 : 0.5);
-			layer_gain = Math.min(1, lum(m2) * (three ? lum(m3) : 1) * scale_up);
-			notes.push('three scrolling texture layers in WoW; the first layer is drawn, at ' + layer_gain.toFixed(2) + ' of its brightness (the average of the others)');
+			if (ctx.export_sprite_texture && cells === 1) {
+				notes.push('three scrolling texture layers in WoW; drawn as their product at rest (the scrolling is lost)');
+			} else {
+				const m2 = ctx.texture_mean ? await ctx.texture_mean(ctx.resolve_texture(p.textures[1])) : null;
+				const m3 = three && ctx.texture_mean ? await ctx.texture_mean(ctx.resolve_texture(p.textures[2])) : null;
+				const lum = (c) => (c ? Math.max(c[0], c[1], c[2]) : 0.5);
+				layer_gain = Math.min(1, Math.max(0.25, lum(m2) * (three ? lum(m3) : 1) * scale_up));
+				notes.push('three scrolling texture layers in WoW; the first layer is drawn, at ' + layer_gain.toFixed(2) + ' of its brightness (the average of the others)');
+			}
 		}
 
 		layer_gains[p.index] = layer_gain;
@@ -284,10 +311,12 @@ const convert_effects = async (m2, ctx) => {
 		}
 
 		// placement
-		const pos = to_model(p.position).map((v, i) => v * scale - origin[i]);
-		const dir = to_model([0, 0, 1]);
-		const side_a = to_model([1, 0, 0]);
-		const side_b = to_model([0, 1, 0]);
+		// where the emitter sits and points in the game model (with its bone's pose when the export has one)
+		const frame = ctx.emitter_frame ? ctx.emitter_frame(p.position, p.bone) : { pos: to_model(p.position).map(v => v * scale), axes: [to_model([1, 0, 0]), to_model([0, 1, 0]), to_model([0, 0, 1])] };
+		const pos = frame.pos.map((v, i) => v - origin[i]);
+		const dir = frame.axes[2];
+		const side_a = frame.axes[0];
+		const side_b = frame.axes[1];
 
 		const speed = rest_value(t.emissionSpeed) * scale;
 		const speed_var = Math.abs(rest_value(t.speedVariation));
@@ -544,7 +573,11 @@ const convert_effects = async (m2, ctx) => {
 		// a sprite shader on the whole texture per emitter: the engine picks atlas cells itself
 		full.exactShaders = [];
 		for (const p of full.particles) {
-			const map = tex_paths[p.textures[0]];
+			const one_cell = Math.max(1, p.textureRows) * Math.max(1, p.textureCols) === 1;
+			let map = tex_paths[p.textures[0]];
+			if (ctx.export_sprite_texture && (p.blendingType === 4 || (p.multiTexture && one_cell)))
+				map = (await sprite_texture(p.multiTexture && !one_cell ? { ...p, multiTexture: false } : p)) ?? map;
+
 			const name = 'gfx/effects/wow/' + ctx.name + '_p' + p.index + 'x';
 			full.exactShaders.push(map ? name : null);
 			if (map)
@@ -552,6 +585,7 @@ const convert_effects = async (m2, ctx) => {
 		}
 
 		full.layerGains = full.particles.map(p => layer_gains[p.index] ?? 1);
+		full.frames = full.particles.map(p => (ctx.emitter_frame ? ctx.emitter_frame(p.position, p.bone) : null));
 		full.format = 'wow.export/effects-ja';
 		full.game = {
 			scale,
@@ -623,6 +657,10 @@ const m2fx_text = (parts) => {
 			out.push('\t\tshader "' + shader + '"');
 			out.push('\t\tflags ' + (p.flags >>> 0) + ' blend ' + p.blendingType + ' emitter ' + p.emitterType + ' headtail ' + p.headOrTail + ' rows ' + Math.max(1, p.textureRows) + ' cols ' + Math.max(1, p.textureCols));
 			out.push('\t\tpos ' + p.position.map(f).join(' '));
+			// place (game units) and x, y, z axes of the emitter in the game model
+			const fr = part.frames?.[pi];
+			if (fr)
+				out.push('\t\tframe ' + fr.pos.map(f).join(' ') + '  ' + fr.axes.map(a => a.map(f).join(' ')).join('  '));
 			out.push('\t\tvary ' + [p.lifespanVary, p.emissionRateVary, p.scaleVary[0], p.scaleVary[1]].map(f).join(' '));
 			out.push('\t\tspin ' + [p.baseSpin, p.baseSpinVary, p.spin, p.spinVary].map(f).join(' '));
 			out.push('\t\tmisc ' + [p.drag, p.tailLength, (p.colorMult ?? 1) * (part.layerGains?.[pi] ?? 1), p.alphaMult ?? 1, p.compressedGravity ? 1 : 0, p.zSourceOverride ?? -1].map(f).join(' '));

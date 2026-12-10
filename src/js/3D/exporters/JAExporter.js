@@ -284,6 +284,153 @@ class JAExporter {
 	}
 
 	/**
+	 * Pixels of a texture: { w, h, px } (RGBA bytes), or null.
+	 */
+	async load_pixels(file_data_id) {
+		if (typeof file_data_id !== 'number' || !(file_data_id > 0))
+			return null;
+
+		this.pixel_cache ??= new Map();
+		if (this.pixel_cache.has(file_data_id))
+			return this.pixel_cache.get(file_data_id);
+
+		let out = null;
+		try {
+			const blp = new BLPFile(await core.view.casc.getFile(file_data_id));
+			const px = blp.toUInt8Array(0, 0b1111);
+			out = { w: blp.width, h: blp.height, px };
+		} catch (e) {
+			this.issue('texture ' + file_data_id + ' could not be read: ' + e.message);
+		}
+
+		this.pixel_cache.set(file_data_id, out);
+		return out;
+	}
+
+	/**
+	 * Write RGBA pixels as a PNG in the model folder; returns the game path without extension.
+	 */
+	async write_pixels(base, w, h, px) {
+		const room = this.name_room();
+		let name = slug(base, room);
+		while (this.files.includes(this.model_dir + '/' + name + '.png'))
+			name = name.slice(0, room - 4) + '_' + this.files.length % 1000;
+
+		const game_path = this.model_dir + '/' + name;
+		const full = path.join(this.root, game_path + '.png');
+		await fsp.mkdir(path.dirname(full), { recursive: true });
+		const png = new PNGWriter(w, h);
+		png.getPixelData().set(px);
+		await png.getBuffer().writeToFile(full);
+		this.files.push(game_path + '.png');
+		return game_path;
+	}
+
+	/**
+	 * A texture for a sprite that is added to the scene: WoW weighs the colour by the texture's
+	 * alpha, the game's additive sprites cannot, so the alpha is multiplied into the colour.
+	 * With more ids (multi-texture emitters) the layers are multiplied first: layer k is tiled
+	 * `scales[k - 1]` times over the quad, the product times `gain`.
+	 */
+	async export_sprite_texture(ids, opts = {}) {
+		const key = 'sprite:' + ids.join(',') + ':' + JSON.stringify(opts);
+		if (this.texture_paths.has(key))
+			return this.texture_paths.get(key);
+
+		let game_path = null;
+		const layers = [];
+		for (const id of ids)
+			layers.push(await this.load_pixels(id));
+
+		const first = layers[0];
+		if (first && layers.every(l => l !== null)) {
+			const w = first.w, h = first.h;
+			const out = new Uint8Array(w * h * 4);
+			const gain = opts.gain ?? 1;
+			const scales = opts.scales ?? [];
+			for (let y = 0; y < h; y++) {
+				for (let x = 0; x < w; x++) {
+					const o = (y * w + x) * 4;
+					let r = first.px[o] / 255, g = first.px[o + 1] / 255, b = first.px[o + 2] / 255, a = first.px[o + 3] / 255;
+					for (let k = 1; k < layers.length; k++) {
+						const l = layers[k];
+						const s = scales[k - 1] || 1;
+						const lx = Math.floor(((x / w) * s % 1) * l.w) % l.w, ly = Math.floor(((y / h) * s % 1) * l.h) % l.h;
+						const lo = (ly * l.w + lx) * 4;
+						if (opts.colors === undefined || k < opts.colors) {
+							r *= l.px[lo] / 255;
+							g *= l.px[lo + 1] / 255;
+							b *= l.px[lo + 2] / 255;
+						}
+
+						a *= l.px[lo + 3] / 255;
+					}
+
+					const m = opts.premultiply === false ? gain : gain * a;
+					out[o] = Math.min(255, Math.round(r * m * 255));
+					out[o + 1] = Math.min(255, Math.round(g * m * 255));
+					out[o + 2] = Math.min(255, Math.round(b * m * 255));
+					out[o + 3] = opts.premultiply === false ? Math.round(a * 255) : 255;
+				}
+			}
+
+			const file_name = listfile.getByID(ids[0]);
+			game_path = await this.write_pixels((file_name ? path.basename(file_name, '.blp') : 'tex_' + ids[0]).slice(0, 18) + '_fx' + this.texture_paths.size, w, h, out);
+		}
+
+		this.texture_paths.set(key, game_path);
+		return game_path;
+	}
+
+	/**
+	 * Frames of a layer multiplied by a second texture that scrolls over it (what a WoW pixel
+	 * shader does in one draw): a loop the game plays as an animated texture.
+	 * @param {number} base_id texture of the layer
+	 * @param {number} over_id texture that multiplies it
+	 * @param {number[]} rel scroll of the second texture relative to the layer, uv per second
+	 * @returns {{ maps: string[], fps: number }|null}
+	 */
+	async bake_multiplied_layer(base_id, over_id, rel) {
+		const base = await this.load_pixels(base_id), over = await this.load_pixels(over_id);
+		if (!base || !over)
+			return null;
+
+		const speed = Math.max(Math.abs(rel[0]), Math.abs(rel[1]));
+		const moving = speed > 1e-4;
+		const frames = moving ? 8 : 1;
+		// one full pass of the faster axis, kept between half a second and twenty seconds
+		const period = moving ? Math.max(0.5, Math.min(20, 1 / speed)) : 1;
+
+		// at most 256 pixels a side: eight frames of every layer add up
+		const step = Math.max(1, Math.ceil(Math.max(base.w, base.h) / 256));
+		const w = Math.floor(base.w / step), h = Math.floor(base.h / step);
+		const maps = [];
+		for (let f = 0; f < frames; f++) {
+			const ou = rel[0] * period * f / frames, ov = rel[1] * period * f / frames;
+			const out = new Uint8Array(w * h * 4);
+			for (let y = 0; y < h; y++) {
+				for (let x = 0; x < w; x++) {
+					const bo = ((y * step) * base.w + x * step) * 4;
+					let u = (x / w + ou) % 1, v = (y / h + ov) % 1;
+					if (u < 0) u += 1;
+					if (v < 0) v += 1;
+					const oo = (Math.min(over.h - 1, Math.floor(v * over.h)) * over.w + Math.min(over.w - 1, Math.floor(u * over.w))) * 4;
+					const o = (y * w + x) * 4;
+					out[o] = base.px[bo] * over.px[oo] / 255;
+					out[o + 1] = base.px[bo + 1] * over.px[oo + 1] / 255;
+					out[o + 2] = base.px[bo + 2] * over.px[oo + 2] / 255;
+					out[o + 3] = base.px[bo + 3] * over.px[oo + 3] / 255;
+				}
+			}
+
+			const file_name = listfile.getByID(base_id);
+			maps.push(await this.write_pixels((file_name ? path.basename(file_name, '.blp') : 'tex_' + base_id).slice(0, 14) + '_m' + (this.bake_count = (this.bake_count ?? 0) + 1), w, h, out));
+		}
+
+		return { maps, fps: frames / period };
+	}
+
+	/**
 	 * Average colour ([r, g, b], 0..1) of a texture, weighted by its alpha; null when it cannot be read.
 	 */
 	async texture_mean(file_data_id) {
@@ -463,11 +610,19 @@ class JAExporter {
 					// WoW multiplies the layer before it by this texture (usually a scrolling noise that
 					// makes a glow flicker). The game cannot multiply two textures inside one added layer,
 					// so the layer is dimmed by the texture's average brightness instead.
-					const mean = await this.texture_mean(file_data_id);
 					const last = stages[stages.length - 1];
-					if (last && mean !== null && last.blend >= 3) {
+					const rel = scroll ? [scroll[0] - (last?.scroll?.[0] ?? 0), scroll[1] - (last?.scroll?.[1] ?? 0)] : [-(last?.scroll?.[0] ?? 0), -(last?.scroll?.[1] ?? 0)];
+					const baked = last && last.blend >= 3 && typeof last.id === 'number' && !last.frames ? await this.bake_multiplied_layer(last.id, file_data_id, rel) : null;
+					if (baked) {
+						// the product of the two textures, as a loop of frames
+						last.frames = baked.maps;
+						last.fps = baked.fps;
+						if (baked.maps.length > 1)
+							this.issue('mesh section ' + section_index + ': texture ' + path.posix.basename(map) + ' is multiplied in by a WoW pixel shader (shader id ' + unit.shaderID + '); baked as a loop of ' + baked.maps.length + ' frames (' + (baked.maps.length / baked.fps).toFixed(1) + ' s)');
+					} else if (last && last.blend >= 3 && (await this.texture_mean(file_data_id)) !== null) {
+						const mean = await this.texture_mean(file_data_id);
 						last.dim = (last.dim ?? [1, 1, 1]).map((v, k) => v * mean[k]);
-						this.issue('mesh section ' + section_index + ': texture ' + path.posix.basename(map) + ' is multiplied in by a WoW pixel shader (shader id ' + unit.shaderID + '); the layer is tinted by its average colour (' + mean.map(v => v.toFixed(2)).join(' ') + ') instead, its movement is lost');
+						this.issue('mesh section ' + section_index + ': texture ' + path.posix.basename(map) + ' is multiplied in by a WoW pixel shader (shader id ' + unit.shaderID + '); the layer is tinted by its average colour instead, its movement is lost');
 					} else {
 						this.issue('mesh section ' + section_index + ': texture ' + path.posix.basename(map) + ' is mixed in by a WoW pixel shader (shader id ' + unit.shaderID + '); not converted');
 					}
@@ -490,7 +645,7 @@ class JAExporter {
 				const weight_track = weight_index !== undefined && weight_index !== 0xFFFF ? m2.textureWeights?.[weight_index] : undefined;
 				const weight = weight_track ? Math.max(0, Math.min(1, track_mean(weight_track, 32767) / 32767)) : 1;
 
-				stages.push({ map, blend, unlit: (material.flags & 0x1) !== 0, scroll, env, tint, opacity: opacity * weight });
+				stages.push({ map, id: file_data_id, blend, unlit: (material.flags & 0x1) !== 0, scroll, env, tint, opacity: opacity * weight });
 			}
 		}
 
@@ -517,7 +672,10 @@ class JAExporter {
 				out.push('\tcull disable');
 
 			for (const st of sh.stages) {
-				out.push('\t{', '\t\tmap ' + st.map);
+				if (st.frames?.length > 1)
+					out.push('\t{', '\t\tanimMap ' + st.fps.toFixed(3) + ' ' + st.frames.join(' '));
+				else
+					out.push('\t{', '\t\tmap ' + (st.frames?.[0] ?? st.map));
 				switch (st.blend) {
 					case 1: out.push('\t\talphaFunc GE128', '\t\tdepthWrite'); break;
 					case 2: out.push('\t\tblendFunc GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA'); break;
@@ -584,6 +742,39 @@ class JAExporter {
 			for (let k = 0; k < 3; k++) {
 				positions[i * 3 + k] = p[k] * scale;
 				normals[i * 3 + k] = n[k] / len;
+			}
+		}
+
+		// a rigid export is written in the pose of its first animation frame
+		if (this.pose && src === this.main_src) {
+			const pose = this.pose;
+			const posed = new Float32Array(count * 3), posed_n = new Float32Array(count * 3);
+			for (let i = 0; i < count; i++) {
+				let total = 0;
+				for (let k = 0; k < 4; k++) {
+					const w = m2.boneWeights[i * 4 + k] / 255;
+					const b = bone_indices[i * 4 + k];
+					if (w <= 0 || b * 12 + 12 > pose.length)
+						continue;
+
+					const m = pose.subarray(b * 12, b * 12 + 12);
+					const x = positions[i * 3], y = positions[i * 3 + 1], z = positions[i * 3 + 2];
+					const nx = normals[i * 3], ny = normals[i * 3 + 1], nz = normals[i * 3 + 2];
+					for (let r = 0; r < 3; r++) {
+						posed[i * 3 + r] += w * (m[r * 4] * x + m[r * 4 + 1] * y + m[r * 4 + 2] * z + m[r * 4 + 3]);
+						posed_n[i * 3 + r] += w * (m[r * 4] * nx + m[r * 4 + 1] * ny + m[r * 4 + 2] * nz);
+					}
+
+					total += w;
+				}
+
+				if (total > 0) {
+					const len = Math.hypot(posed_n[i * 3], posed_n[i * 3 + 1], posed_n[i * 3 + 2]) || 1;
+					for (let r = 0; r < 3; r++) {
+						positions[i * 3 + r] = posed[i * 3 + r] / total;
+						normals[i * 3 + r] = posed_n[i * 3 + r] / len;
+					}
+				}
 			}
 		}
 
@@ -773,6 +964,83 @@ class JAExporter {
 	}
 
 	/**
+	 * Where every bone stands at the start of the model's first animation, as 3x4 matrices in game
+	 * space that move rest-pose points there. A rigid export (a weapon) is written in this pose: it
+	 * is what a viewer shows, and emitters point where their bones point in it.
+	 */
+	build_pose() {
+		const bones = this.skel.bones ?? [];
+		const anims = this.skel.animations ?? [];
+		if (bones.length === 0 || anims.length === 0)
+			return null;
+
+		let anim = anims.findIndex(a => a.id === 0 && a.variationIndex === 0);
+		if (anim === -1)
+			anim = 0;
+
+		const local = new Float32Array(bones.length * 12);
+		for (let b = 0; b < bones.length; b++)
+			this.bone_local(b, anim, 0, local, b * 12);
+
+		const world = new Float32Array(bones.length * 12);
+		const done = new Uint8Array(bones.length);
+		const solve = (b) => {
+			if (done[b])
+				return;
+
+			const parent = bones[b].parentBone;
+			const l = local.subarray(b * 12, b * 12 + 12);
+			if (parent >= 0 && parent < bones.length && parent !== b) {
+				solve(parent);
+				const p = world.subarray(parent * 12, parent * 12 + 12);
+				for (let r = 0; r < 3; r++) {
+					for (let c = 0; c < 3; c++)
+						world[b * 12 + r * 4 + c] = p[r * 4] * l[c] + p[r * 4 + 1] * l[4 + c] + p[r * 4 + 2] * l[8 + c];
+
+					world[b * 12 + r * 4 + 3] = p[r * 4] * l[3] + p[r * 4 + 1] * l[7] + p[r * 4 + 2] * l[11] + p[r * 4 + 3];
+				}
+			} else {
+				world.set(l, b * 12);
+			}
+
+			done[b] = 1;
+		};
+
+		for (let b = 0; b < bones.length; b++)
+			solve(b);
+
+		// nothing moves: no pose needed
+		let moved = false;
+		for (let b = 0; b < bones.length && !moved; b++) {
+			const m = world.subarray(b * 12, b * 12 + 12);
+			moved = Math.abs(m[0] - 1) > 1e-4 || Math.abs(m[5] - 1) > 1e-4 || Math.abs(m[10] - 1) > 1e-4 || Math.abs(m[3]) > 1e-3 || Math.abs(m[7]) > 1e-3 || Math.abs(m[11]) > 1e-3;
+		}
+
+		return moved ? world : null;
+	}
+
+	/**
+	 * Place and axes of an emitter in the game model: { pos: [3] game units, axes: [x, y, z] }.
+	 * @param {number[]} position emitter position, WoW axes (yards)
+	 * @param {number} bone
+	 */
+	emitter_frame(position, bone) {
+		const to_game = (v) => mul_axes(this.axes, v[0], v[2], -v[1]);
+		let pos = to_game(position).map(v => v * this.scale);
+		let axes = [to_game([1, 0, 0]), to_game([0, 1, 0]), to_game([0, 0, 1])];
+		const pose = this.src === this.main_src ? this.pose : null;
+		if (pose && bone >= 0 && bone * 12 + 12 <= pose.length) {
+			const m = pose.subarray(bone * 12, bone * 12 + 12);
+			const rot = (v) => [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[4] * v[0] + m[5] * v[1] + m[6] * v[2], m[8] * v[0] + m[9] * v[1] + m[10] * v[2]];
+			const r = rot(pos);
+			pos = [r[0] + m[3], r[1] + m[7], r[2] + m[11]];
+			axes = axes.map(rot);
+		}
+
+		return { pos, axes };
+	}
+
+	/**
 	 * Sample the chosen sequences into frames. Returns { frames, numFrames, entries }.
 	 */
 	async build_animations(num_bones) {
@@ -928,6 +1196,11 @@ class JAExporter {
 
 		// bone index stored per vertex: skeletal models gain a root bone in front
 		this.bone_offset = this.kind === 'skeletal' ? 1 : 0;
+
+		this.main_src = this.src;
+		this.pose = this.kind === 'weapon' ? this.build_pose() : null;
+		if (this.pose)
+			this.issue('the weapon is written in the pose of its first animation frame (a hilt is rigid; its animation is not played)');
 
 		const meshes = await this.gather_meshes(skin);
 		if (meshes.length === 0)
@@ -1105,6 +1378,8 @@ class JAExporter {
 			export_texture: (id) => this.export_texture(id),
 			export_texture_cells: (id, rows, cols) => this.export_texture_cells(id, rows, cols),
 			texture_mean: (id) => this.texture_mean(id),
+			export_sprite_texture: (ids, o) => this.export_sprite_texture(ids, o),
+			emitter_frame: (position, bone) => this.emitter_frame(position, bone),
 			origin: this.kind === 'weapon' ? [0, 0, this.saber.bladeStart] : [0, 0, 0],
 			bolt: this.kind === 'weapon' ? '*blade1' : null,
 			bloom: core.view.config.jaEffectsBloom === true,
@@ -1143,6 +1418,8 @@ class JAExporter {
 				export_texture: (id) => this.export_texture(id),
 				export_texture_cells: (id, rows, cols) => this.export_texture_cells(id, rows, cols),
 				texture_mean: (id) => this.texture_mean(id),
+				export_sprite_texture: (ids, o) => this.export_sprite_texture(ids, o),
+				emitter_frame: (position, bone) => this.emitter_frame(position, bone),
 				origin: off.map(v => -v),
 				bolt: attachment ? '*att_' + eq.attachmentId : null,
 				bloom: core.view.config.jaEffectsBloom === true,
