@@ -1,0 +1,404 @@
+/*!
+	wowexport (https://github.com/Kruithne/wow.export)
+	License: MIT
+ */
+
+// M2 particle emitters -> Jedi Academy effect files (.efx) that the original game can play.
+//
+// The two systems differ. A WoW emitter runs continuously on a bone and animates its
+// values over three keys; a game effect is a template that is played at a point and
+// spawns a fixed number of particles whose values run from a start to an end.
+// The conversion therefore:
+//   - spawns (emission rate x play interval) particles per play; the effect has to be
+//     played again every interval (a saber plays its blade effect once per frame)
+//   - reduces three-key curves to start / end (with a hold when two keys are equal)
+//   - places every emitter at its rest position relative to the point the effect is played at
+// What cannot be represented is listed in the report instead of being dropped silently.
+
+const { build_effects_export } = require('./M2EffectsExport');
+
+const MAX_PRIMITIVES = 24; // per effect file
+const FRAME_INTERVAL_MS = 16; // a saber's blade effect is played once per rendered frame
+const LOOP_INTERVAL_MS = 50; // for effects played by a looping runner (fx_runner, map effects)
+
+const num = (v) => {
+	const s = (Math.round(v * 1000) / 1000).toString();
+	return s === '-0' ? '0' : s;
+};
+
+const range = (a, b) => (Math.abs(a - b) < 1e-4 ? num(a) : num(Math.min(a, b)) + ' ' + num(Math.max(a, b)));
+
+/**
+ * Value of an emitter track at rest (first key of the first sequence that has keys).
+ */
+const rest_value = (track, fallback = 0) => {
+	if (!track?.values)
+		return fallback;
+
+	for (const values of track.values) {
+		if (values && values.length > 0)
+			return values[0];
+	}
+
+	return fallback;
+};
+
+const is_animated = (track) => !!track?.values?.some(v => {
+	if (!v || v.length < 2)
+		return false;
+
+	const first = JSON.stringify(v[0]);
+	return v.some(x => JSON.stringify(x) !== first);
+});
+
+/**
+ * Reduce a three-key curve to what an effect value can do.
+ * @returns {{ start, end, flags: string|null, parm: number|null, lossy: boolean }}
+ */
+const reduce_curve = (track, to_number = (v) => v, fade_in_skip = false) => {
+	const values = (track?.values ?? []).map(to_number);
+	const times = track?.times ?? [];
+	if (values.length === 0)
+		return { start: null, end: null, flags: null, parm: null, lossy: false };
+
+	const first = values[0], last = values[values.length - 1];
+	if (values.length < 3)
+		return { start: first, end: last, flags: 'linear', parm: null, lossy: false };
+
+	const mid = values[1];
+	const mid_time = Math.max(1, Math.min(99, Math.round((times[1] ?? 0.5) * 100)));
+	const same = (a, b) => JSON.stringify([].concat(a).map(x => Math.round(x * 100))) === JSON.stringify([].concat(b).map(x => Math.round(x * 100)));
+
+	if (same(first, mid) && same(mid, last))
+		return { start: first, end: last, flags: null, parm: null, lossy: false };
+
+	// holds the start value, then changes
+	if (same(first, mid))
+		return { start: first, end: last, flags: 'nonlinear', parm: mid_time, lossy: false };
+
+	// reaches the end value early and stays
+	if (same(mid, last))
+		return { start: first, end: last, flags: 'linear clamp', parm: mid_time, lossy: false };
+
+	// rises and falls: an effect value cannot; start at the peak
+	if (fade_in_skip && Math.abs(first) < Math.abs(mid) && Math.abs(last) < Math.abs(mid))
+		return { start: mid, end: last, flags: 'linear', parm: null, lossy: true };
+
+	return { start: first, end: last, flags: 'linear', parm: null, lossy: true };
+};
+
+const sprite_shader = (name, maps, blend, fps) => {
+	const out = [name, '{', '\tcull disable', '\t{'];
+	if (maps.length > 1)
+		out.push('\t\tanimMap ' + num(fps) + ' ' + maps.join(' '));
+	else
+		out.push('\t\tmap ' + maps[0]);
+
+	switch (blend) {
+		case 0:
+		case 1:
+		case 2:
+			out.push('\t\tblendFunc GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA', '\t\trgbGen vertex', '\t\talphaGen vertex');
+			break;
+		case 3:
+			out.push('\t\tblendFunc GL_ONE GL_ONE', '\t\trgbGen vertex');
+			break;
+		case 5:
+			out.push('\t\tblendFunc GL_DST_COLOR GL_ZERO', '\t\trgbGen vertex');
+			break;
+		case 6:
+			out.push('\t\tblendFunc GL_DST_COLOR GL_SRC_COLOR', '\t\trgbGen vertex');
+			break;
+		case 7:
+			out.push('\t\tblendFunc GL_ONE GL_ONE_MINUS_SRC_ALPHA', '\t\trgbGen vertex', '\t\talphaGen vertex');
+			break;
+		default:
+			out.push('\t\tblendFunc GL_SRC_ALPHA GL_ONE', '\t\trgbGen vertex');
+	}
+
+	out.push('\t}', '}', '');
+	return out.join('\n');
+};
+
+/**
+ * @param {M2Loader} m2
+ * @param {object} ctx { name, kind, axes, scale, resolve_texture(index), export_texture(id), export_texture_cells(id, rows, cols), issue(text), origin: [3] }
+ * @returns {Promise<{ files: {path, data}[], shaders: string[], summary: object, bladeEffect: string|null }>}
+ */
+const convert_effects = async (m2, ctx) => {
+	const result = { files: [], shaders: [], summary: { particleEmitters: 0, ribbonEmitters: 0, converted: 0, skipped: [], effect: null, playEveryMs: null, notes: [] }, bladeEffect: null };
+	const data = build_effects_export(m2, {});
+	if (data === null)
+		return result;
+
+	const summary = result.summary;
+	summary.particleEmitters = data.particles.length;
+	summary.ribbonEmitters = data.ribbons.length;
+
+	const is_weapon = ctx.kind === 'weapon';
+	const interval = is_weapon ? FRAME_INTERVAL_MS : LOOP_INTERVAL_MS;
+	summary.playEveryMs = interval;
+
+	const axes = ctx.axes, scale = ctx.scale;
+	// WoW axes -> game model space (the loader's space is (x, z, -y) of WoW's)
+	const to_model = (v) => [
+		(axes[0] * v[0] + axes[1] * v[2] - axes[2] * v[1]),
+		(axes[3] * v[0] + axes[4] * v[2] - axes[5] * v[1]),
+		(axes[6] * v[0] + axes[7] * v[2] - axes[8] * v[1])
+	];
+
+	// model space -> the effect's own axes. A blade tag gives the effect the axes
+	// (model y, -model z, model x); elsewhere the effect uses world axes directly.
+	const to_fx = (v) => (is_weapon ? [v[1], -v[2], v[0]] : v);
+	const origin = ctx.origin ?? [0, 0, 0];
+
+	const prims = [];
+	for (const p of data.particles) {
+		const label = 'particle emitter ' + p.index;
+		const skip = (why) => {
+			summary.skipped.push({ emitter: p.index, reason: why });
+			ctx.issue(label + ' not converted: ' + why);
+		};
+
+		if (prims.length >= MAX_PRIMITIVES) {
+			skip('an effect file holds at most ' + MAX_PRIMITIVES + ' primitives');
+			continue;
+		}
+
+		if (p.geometryModel) {
+			skip('it emits models (' + p.geometryModel + '), not sprites');
+			continue;
+		}
+
+		const t = p.tracks;
+		const rate = rest_value(t.emissionRate);
+		const life = rest_value(t.lifespan);
+		if (!(rate > 0) || !(life > 0)) {
+			skip('emission rate or lifespan is zero at rest');
+			continue;
+		}
+
+		const notes = [];
+		for (const key of ['emissionRate', 'lifespan', 'emissionSpeed', 'gravity', 'emissionAreaLength', 'emissionAreaWidth']) {
+			if (is_animated(t[key]))
+				notes.push(key + ' is animated; its first value is used');
+		}
+
+		if (is_animated(t.enabled))
+			notes.push('the emitter switches on and off with the animation; the effect is always on');
+
+		// texture: one file, or one per atlas cell
+		const tex_id = ctx.resolve_texture(p.textures[0]);
+		if (!(tex_id > 0)) {
+			skip('its texture slot has no file');
+			continue;
+		}
+
+		const cells = Math.max(1, p.textureRows) * Math.max(1, p.textureCols);
+		let maps;
+		if (cells > 1) {
+			maps = await ctx.export_texture_cells(tex_id, Math.max(1, p.textureRows), Math.max(1, p.textureCols));
+		} else {
+			const map = await ctx.export_texture(tex_id);
+			maps = map ? [map] : null;
+		}
+
+		if (!maps || maps.length === 0) {
+			skip('its texture could not be exported');
+			continue;
+		}
+
+		if (p.multiTexture)
+			notes.push('three scrolling texture layers in WoW; the first layer only');
+
+		// which cells does a particle show
+		const cell_values = (p.headCellTrack?.values ?? [0]).map(v => Math.max(0, Math.min(cells - 1, Math.round(v))));
+		const random_cell = (p.flags & 0x10000) !== 0;
+		const shader_names = [];
+		const shader_base = 'gfx/effects/wow/' + ctx.name + '_p' + p.index;
+		if (cells === 1) {
+			shader_names.push(shader_base);
+			result.shaders.push(sprite_shader(shader_base, maps, p.blendingType, 0));
+		} else if (random_cell) {
+			// a random cell per particle: one shader per cell, the effect picks one at random
+			maps.slice(0, 16).forEach((m, i) => {
+				shader_names.push(shader_base + '_' + i);
+				result.shaders.push(sprite_shader(shader_base + '_' + i, [m], p.blendingType, 0));
+			});
+		} else {
+			const first = cell_values[0], last = cell_values[cell_values.length - 1];
+			const lo = Math.min(first, last), hi = Math.max(first, last);
+			let frames = maps.slice(lo, hi + 1);
+			if (frames.length > 8) {
+				notes.push('flipbook of ' + frames.length + ' frames reduced to 8 (limit of an animated shader)');
+				frames = Array.from({ length: 8 }, (_, i) => frames[Math.floor(i * frames.length / 8)]);
+			}
+
+			shader_names.push(shader_base);
+			result.shaders.push(sprite_shader(shader_base, frames, p.blendingType, frames.length / life));
+			if (frames.length > 1)
+				notes.push('flipbook runs on the shader clock, not per particle');
+		}
+
+		// placement
+		const pos = to_model(p.position).map((v, i) => v * scale - origin[i]);
+		const dir = to_model([0, 0, 1]);
+		const side_a = to_model([1, 0, 0]);
+		const side_b = to_model([0, 1, 0]);
+
+		const speed = rest_value(t.emissionSpeed) * scale;
+		const speed_var = Math.abs(rest_value(t.speedVariation));
+		const spread = Math.min(Math.PI, Math.abs(rest_value(t.verticalRange)));
+		const length = rest_value(t.emissionAreaLength) * scale;
+		const width = rest_value(t.emissionAreaWidth) * scale;
+		const gravity = rest_value(t.gravity);
+
+		const lines = ['Particle', '{', '\tname\t\t\tp' + p.index];
+		const spawn_flags = [];
+		const flags = [];
+		if (!is_weapon)
+			spawn_flags.push('cheapOrgCalc', 'absoluteVel', 'absoluteAccel');
+
+		const per_play = rate * interval / 1000;
+		lines.push('\tcount\t\t\t' + (per_play >= 1 ? range(Math.floor(per_play), Math.ceil(per_play)) : range(0, per_play * 2)));
+		lines.push('\tlife\t\t\t' + range(Math.max(50, (life - Math.abs(p.lifespanVary)) * 1000), (life + Math.abs(p.lifespanVary)) * 1000));
+		if (!is_weapon)
+			lines.push('\tdelay\t\t\t0 ' + interval);
+
+		// origin: a box for plane emitters, a sphere shell for sphere emitters
+		const o_min = [0, 0, 0], o_max = [0, 0, 0];
+		const add_box = (axis_vec, half) => {
+			const f = to_fx(axis_vec);
+			for (let i = 0; i < 3; i++) {
+				o_min[i] -= Math.abs(f[i]) * half;
+				o_max[i] += Math.abs(f[i]) * half;
+			}
+		};
+
+		const fx_pos = to_fx(pos);
+		if (p.emitterType === 2) {
+			spawn_flags.push('orgOnSphere', 'axisFromSphere');
+			lines.push('\tradius\t\t\t' + range(Math.min(length, width), Math.max(length, width)));
+		} else {
+			if (p.emitterType !== 1)
+				notes.push('emitter shape ' + p.emitter + ' treated as a plane');
+
+			add_box(side_a, length / 2);
+			add_box(side_b, width / 2);
+		}
+
+		lines.push('\torigin\t\t\t' + [0, 1, 2].map(i => num(fx_pos[i] + o_min[i])).join(' ') + (o_min.some((v, i) => Math.abs(v - o_max[i]) > 1e-4) ? '   ' + [0, 1, 2].map(i => num(fx_pos[i] + o_max[i])).join(' ') : ''));
+
+		// velocity: along the emitter's axis, spread sideways by the cone angle
+		if (speed !== 0) {
+			if (p.emitterType === 2) {
+				lines.push('\tvelocity\t\t' + range(speed * (1 - speed_var), speed * (1 + speed_var)) + (speed_var > 0 ? '' : ' 0 0'));
+			} else {
+				const along = to_fx(dir), a = to_fx(side_a), b = to_fx(side_b);
+				const lo = speed * (1 - speed_var) * Math.cos(Math.min(spread, Math.PI / 2)), hi = speed * (1 + speed_var);
+				const lateral = Math.abs(speed) * Math.sin(Math.min(spread, Math.PI / 2));
+				const v_min = [0, 0, 0], v_max = [0, 0, 0];
+				for (let i = 0; i < 3; i++) {
+					const c1 = along[i] * lo, c2 = along[i] * hi;
+					const l = (Math.abs(a[i]) + Math.abs(b[i])) * lateral;
+					v_min[i] = Math.min(c1, c2) - l;
+					v_max[i] = Math.max(c1, c2) + l;
+				}
+
+				lines.push('\tvelocity\t\t' + v_min.map(num).join(' ') + '   ' + v_max.map(num).join(' '));
+			}
+		}
+
+		if (p.compressedGravity || Array.isArray(gravity))
+			notes.push('gravity is a direction vector in WoW; not converted');
+		else if (gravity !== 0)
+			lines.push('\tgravity\t\t\t' + num(-gravity * scale));
+
+		if (p.drag > 0)
+			notes.push('drag ' + num(p.drag) + ' has no counterpart; particles keep their speed');
+
+		if ((p.flags & 0x10) === 0 && speed !== 0)
+			notes.push('particles follow their bone in WoW; in the game they stay where they were spawned');
+
+		// spin (radians per second -> degrees)
+		const deg = 180 / Math.PI;
+		if (p.baseSpin !== 0 || p.baseSpinVary !== 0)
+			lines.push('\trotation\t\t' + range((p.baseSpin - p.baseSpinVary) * deg, (p.baseSpin + p.baseSpinVary) * deg));
+
+		if (p.spin !== 0 || p.spinVary !== 0)
+			lines.push('\trotationDelta\t' + range((p.spin - p.spinVary) * deg / 10, (p.spin + p.spinVary) * deg / 10)); // the game turns a particle by a hundredth of this per millisecond
+
+		const group = (name, curve, fmt) => {
+			if (curve.start === null)
+				return;
+
+			lines.push('\t' + name, '\t{', '\t\tstart\t\t\t' + fmt(curve.start));
+			if (curve.flags !== null) {
+				lines.push('\t\tend\t\t\t\t' + fmt(curve.end));
+				if (curve.parm !== null)
+					lines.push('\t\tparm\t\t\t' + curve.parm);
+
+				lines.push('\t\tflags\t\t\t' + curve.flags);
+			}
+
+			lines.push('\t}');
+			if (curve.lossy)
+				notes.push(name + ' has three different keys; start and end are kept');
+		};
+
+		const color_mult = p.colorMult ?? 1, alpha_mult = p.alphaMult ?? 1;
+		group('rgb', reduce_curve(p.colorTrack, v => v.map(c => Math.min(1, c / 255 * color_mult))), v => v.map(num).join(' '));
+		group('alpha', reduce_curve(p.alphaTrack, v => Math.min(1, v * alpha_mult), true), num);
+		group('size', reduce_curve(p.scaleTrack, v => v[0] * scale), num);
+
+		if (p.scaleTrack?.values?.some(v => Math.abs(v[0] - v[1]) > 1e-4 * Math.max(1, Math.abs(v[0]))))
+			notes.push('particles are not square in WoW; the width is used for both sides');
+
+		if (p.blendingType <= 2 || p.blendingType === 7)
+			flags.push('useAlpha');
+
+		if (p.particleType !== 0 || (p.flags & 0x40000))
+			notes.push('tail / trail particles are drawn as plain sprites');
+
+		if (flags.length > 0)
+			lines.push('\tflags\t\t\t' + flags.join(' '));
+
+		if (spawn_flags.length > 0)
+			lines.push('\tspawnFlags\t\t' + spawn_flags.join(' '));
+
+		lines.push('\tshaders', '\t[');
+		for (const s of shader_names)
+			lines.push('\t\t' + s);
+
+		lines.push('\t]', '}', '');
+		prims.push(lines.join('\n'));
+		summary.converted++;
+
+		for (const n of notes)
+			ctx.issue(label + ': ' + n);
+
+		summary.notes.push({ emitter: p.index, bone: p.bone, ratePerSecond: rate, lifeSeconds: life, liveParticles: Math.round(rate * life), notes });
+	}
+
+	for (const r of data.ribbons) {
+		summary.skipped.push({ ribbon: r.index, reason: 'the game has no ribbon that follows a bone' });
+		ctx.issue('ribbon emitter ' + r.index + ' not converted: the game has no ribbon that follows a bone (needs an engine extension)');
+	}
+
+	if (prims.length === 0)
+		return result;
+
+	const effect_name = 'wow/' + ctx.name;
+	const text = '// ' + ctx.name + ' - made by wow.export from World of Warcraft particle emitters\n'
+		+ '// play again every ' + interval + ' ms to keep the emitters running\n'
+		+ 'repeatDelay\t\t\t\t' + interval + '\n\n' + prims.join('\n');
+
+	result.files.push({ path: 'effects/' + effect_name + '.efx', data: text });
+	summary.effect = effect_name;
+	if (is_weapon)
+		result.bladeEffect = effect_name;
+
+	return result;
+};
+
+module.exports = { convert_effects, reduce_curve, rest_value };

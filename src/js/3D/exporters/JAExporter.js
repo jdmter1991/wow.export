@@ -1,0 +1,946 @@
+/*!
+	wowexport (https://github.com/Kruithne/wow.export)
+	License: MIT
+ */
+
+// Jedi Academy export of an M2 model: a folder laid out like a .pk3
+// (models/, shaders/, ext_data/, effects/) plus a report of what was
+// written and what could not be represented.
+//
+// Model kinds:
+//   static   models/map_objects/wow/<name>.md3 (one frame)
+//   weapon   models/weapons2/wow_<name>/saber_w.glm on the one-bone "*default"
+//            skeleton, with blade tags and a .sab file, so it is usable as a saber
+//   skeletal models/players/wow_<name>/model.glm + model.gla (the model's own
+//            skeleton), animation.cfg, model_default.skin and an .npc file
+
+const path = require('path');
+const fsp = require('fs').promises;
+const core = require('../../core');
+const log = require('../../log');
+const listfile = require('../../casc/listfile');
+const BLPFile = require('../../casc/blp');
+const PNGWriter = require('../../png-writer');
+const BoneMapper = require('../BoneMapper');
+const SKELLoader = require('../loaders/SKELLoader');
+const GeosetMapper = require('../GeosetMapper');
+const JA = require('../writers/JAModelWriter');
+const { convert_effects } = require('./JAEffectsExport');
+
+const FRAME_MS = 50; // Jedi Academy animations run at 20 frames per second
+const MAX_BONES_STOCK = 72;
+const MAX_BONES_NICJK = 256;
+
+// conversion of a vector from the loader's Y-up space into game space (rows)
+const AXES_DEFAULT = [1, 0, 0, 0, 0, -1, 0, 1, 0]; // WoW x forward, y left, z up = the game's axes
+const AXES_WEAPON = [0, -1, 0, 0, 0, -1, 1, 0, 0]; // a weapon's length (WoW +x) becomes the hilt's +z
+
+// WoW animation id -> the game's animation names that play it
+const ANIMATION_MAP = {
+	0: ['BOTH_STAND1', 'BOTH_STAND2', 'BOTH_STAND3', 'BOTH_STAND4', 'BOTH_STAND6', 'BOTH_STAND1IDLE1', 'BOTH_STAND2IDLE1', 'BOTH_STAND2IDLE2', 'BOTH_STAND5IDLE1', 'BOTH_GUARD_IDLE1', 'BOTH_SLEEP1'],
+	1: ['BOTH_DEATH1', 'BOTH_DEATH2', 'BOTH_DEATH3', 'BOTH_DEATH4', 'BOTH_DEATH5', 'BOTH_DEATH6', 'BOTH_DEATH7', 'BOTH_DEATH8', 'BOTH_DEATH9', 'BOTH_DEATH10', 'BOTH_DEATH11', 'BOTH_DEATH12', 'BOTH_DEATH13', 'BOTH_DEATH14', 'BOTH_DEATH15', 'BOTH_DEATH16', 'BOTH_DEATH17', 'BOTH_DEATH18', 'BOTH_DEATH19', 'BOTH_DEATH20'],
+	4: ['BOTH_WALK1', 'BOTH_WALK2', 'BOTH_WALK5', 'BOTH_WALK6', 'BOTH_WALK7'],
+	5: ['BOTH_RUN1', 'BOTH_RUN2', 'BOTH_RUN4', 'BOTH_SPRINT'],
+	6: ['BOTH_DEAD1', 'BOTH_DEAD2', 'BOTH_DEAD3', 'BOTH_DEAD4', 'BOTH_DEAD5', 'BOTH_DEAD6', 'BOTH_DEAD7', 'BOTH_DEAD8', 'BOTH_DEAD9', 'BOTH_DEAD10'],
+	8: ['BOTH_PAIN1', 'BOTH_PAIN2', 'BOTH_PAIN3', 'BOTH_PAIN4', 'BOTH_PAIN5', 'BOTH_PAIN6', 'BOTH_PAIN7', 'BOTH_PAIN8', 'BOTH_PAIN9', 'BOTH_PAIN10', 'BOTH_PAIN11', 'BOTH_PAIN12', 'BOTH_PAIN13', 'BOTH_PAIN14', 'BOTH_PAIN15', 'BOTH_PAIN16', 'BOTH_PAIN17', 'BOTH_PAIN18'],
+	13: ['BOTH_WALKBACK1', 'BOTH_WALKBACK2', 'BOTH_RUNBACK1', 'BOTH_RUNBACK2'],
+	16: ['BOTH_MELEE1', 'BOTH_MELEE2', 'BOTH_ATTACK1', 'BOTH_ATTACK2', 'BOTH_ATTACK3'],
+	37: ['BOTH_JUMP1'],
+	38: ['BOTH_INAIR1'],
+	39: ['BOTH_LAND1'],
+	41: ['BOTH_SWIM_IDLE1'],
+	42: ['BOTH_SWIMFORWARD']
+};
+
+// used when the model lacks the animation on the left
+const ANIMATION_FALLBACK = { 1: 0, 4: 5, 5: 4, 6: 1, 8: 0, 13: 4, 16: 0, 37: 0, 38: 0, 39: 0, 41: 0, 42: 5 };
+
+const NO_LOOP = new Set([1, 6, 8, 16, 37, 39]);
+
+const slug = (s, max = 24) => (s.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '').slice(0, max) || 'model');
+
+const mul_axes = (m, x, y, z) => [
+	m[0] * x + m[1] * y + m[2] * z,
+	m[3] * x + m[4] * y + m[5] * z,
+	m[6] * x + m[7] * y + m[8] * z
+];
+
+/**
+ * Rotation matrix (row-major 3x3) of a quaternion [x, y, z, w].
+ */
+const quat_to_mat3 = (q) => {
+	const [x, y, z, w] = q;
+	const x2 = x + x, y2 = y + y, z2 = z + z;
+	const xx = x * x2, xy = x * y2, xz = x * z2;
+	const yy = y * y2, yz = y * z2, zz = z * z2;
+	const wx = w * x2, wy = w * y2, wz = w * z2;
+	return [
+		1 - (yy + zz), xy - wz, xz + wy,
+		xy + wz, 1 - (xx + zz), yz - wx,
+		xz - wy, yz + wx, 1 - (xx + yy)
+	];
+};
+
+const find_key = (times, t) => {
+	let lo = 0, hi = times.length - 1;
+	while (lo < hi - 1) {
+		const mid = (lo + hi) >> 1;
+		if (times[mid] <= t)
+			lo = mid;
+		else
+			hi = mid;
+	}
+
+	return lo;
+};
+
+/**
+ * Sample one M2 track of a bone.
+ * @returns {number[]|null} the value, or null when the track has no keys for the sequence
+ */
+const sample_track = (track, anim_index, time_ms, global_loops, is_quat) => {
+	if (!track?.timestamps)
+		return null;
+
+	let index = anim_index;
+	let t = time_ms;
+	if (track.globalSeq !== 0xFFFF && track.globalSeq < global_loops.length) {
+		index = 0;
+		const loop = global_loops[track.globalSeq];
+		t = loop > 0 ? time_ms % loop : 0;
+	}
+
+	const times = track.timestamps[index];
+	const values = track.values[index];
+	if (!times || times.length === 0)
+		return null;
+
+	if (times.length === 1 || t <= times[0])
+		return values[0];
+
+	if (t >= times[times.length - 1])
+		return values[values.length - 1];
+
+	const k = find_key(times, t);
+	const a = values[k], b = values[k + 1];
+	const dt = times[k + 1] - times[k];
+	if (track.interpolation === 0 || dt <= 0)
+		return a;
+
+	const f = (t - times[k]) / dt;
+	if (!is_quat)
+		return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+
+	// shortest-path normalised lerp
+	const dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+	const s = dot < 0 ? -1 : 1;
+	const q = [a[0] + (b[0] * s - a[0]) * f, a[1] + (b[1] * s - a[1]) * f, a[2] + (b[2] * s - a[2]) * f, a[3] + (b[3] * s - a[3]) * f];
+	const len = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+	return [q[0] / len, q[1] / len, q[2] / len, q[3] / len];
+};
+
+class JAExporter {
+	/**
+	 * @param {M2Loader} m2 loaded model
+	 * @param {object} opts
+	 * @param {number} opts.fileDataID
+	 * @param {Array} [opts.variantTextures]
+	 * @param {Array} [opts.geosetMask]
+	 */
+	constructor(m2, opts = {}) {
+		this.m2 = m2;
+		this.fileDataID = opts.fileDataID;
+		this.variantTextures = opts.variantTextures ?? [];
+		this.geosetMask = opts.geosetMask ?? null;
+		this.issues = [];
+		this.files = [];
+	}
+
+	issue(text) {
+		if (!this.issues.includes(text))
+			this.issues.push(text);
+
+		log.write('JA export (%s): %s', this.name, text);
+	}
+
+	/**
+	 * Decide what kind of game asset a model becomes.
+	 */
+	static detect_kind(file_name, m2) {
+		const f = (file_name ?? '').toLowerCase().replace(/\\/g, '/');
+		if (f.includes('/objectcomponents/weapon/') || f.includes('/objectcomponents/shield/'))
+			return 'weapon';
+
+		if (f.startsWith('creature/') || f.startsWith('character/'))
+			return 'skeletal';
+
+		return 'static';
+	}
+
+	async write_file(rel, data) {
+		const full = path.join(this.root, rel);
+		await fsp.mkdir(path.dirname(full), { recursive: true });
+		await fsp.writeFile(full, data);
+		this.files.push(rel.replace(/\\/g, '/'));
+	}
+
+	/**
+	 * The texture file a texture slot resolves to (replaceable slots use the chosen skin).
+	 */
+	resolve_texture(index) {
+		const tex = this.m2.textures[index];
+		const type = this.m2.textureTypes[index];
+		if (tex === undefined)
+			return 0;
+
+		if (type > 0) {
+			if (type >= 11 && type < 14)
+				return this.variantTextures[type - 11] ?? 0;
+
+			if (type > 1 && type < 5)
+				return this.variantTextures[type - 2] ?? 0;
+
+			return tex.fileDataID || 0;
+		}
+
+		return tex.fileDataID;
+	}
+
+	/**
+	 * Write a texture as PNG into the model folder once; returns its game path without extension.
+	 */
+	async export_texture(file_data_id) {
+		if (this.texture_paths.has(file_data_id))
+			return this.texture_paths.get(file_data_id);
+
+		let game_path = null;
+		try {
+			const file_name = listfile.getByID(file_data_id);
+			let base = slug(file_name ? path.basename(file_name, '.blp') : 'tex_' + file_data_id, 30);
+			while ([...this.texture_paths.values()].flat().includes(this.model_dir + '/' + base))
+				base = base.slice(0, 26) + '_' + this.texture_paths.size;
+
+			game_path = this.model_dir + '/' + base;
+			const full = path.join(this.root, game_path + '.png');
+			await fsp.mkdir(path.dirname(full), { recursive: true });
+
+			const data = await core.view.casc.getFile(file_data_id);
+			const blp = new BLPFile(data);
+			await blp.saveToPNG(full, 0b1111);
+			this.files.push(game_path + '.png');
+		} catch (e) {
+			this.issue('texture ' + file_data_id + ' not exported: ' + e.message);
+			game_path = null;
+		}
+
+		this.texture_paths.set(file_data_id, game_path);
+		return game_path;
+	}
+
+	/**
+	 * Cut a texture atlas into one PNG per cell; returns the game paths (row by row).
+	 */
+	async export_texture_cells(file_data_id, rows, cols) {
+		const key = file_data_id + ':' + rows + 'x' + cols;
+		if (this.texture_paths.has(key))
+			return this.texture_paths.get(key);
+
+		let paths = null;
+		try {
+			const file_name = listfile.getByID(file_data_id);
+			const base = slug(file_name ? path.basename(file_name, '.blp') : 'tex_' + file_data_id, 24);
+			const blp = new BLPFile(await core.view.casc.getFile(file_data_id));
+			const pixels = blp.toUInt8Array(0, 0b1111);
+			const cw = Math.floor(blp.width / cols), ch = Math.floor(blp.height / rows);
+			if (cw < 1 || ch < 1)
+				throw new Error('atlas cells smaller than a pixel');
+
+			paths = [];
+			for (let r = 0; r < rows; r++) {
+				for (let c = 0; c < cols; c++) {
+					const png = new PNGWriter(cw, ch);
+					const out = png.getPixelData();
+					for (let y = 0; y < ch; y++) {
+						const src = ((r * ch + y) * blp.width + c * cw) * 4;
+						out.set(pixels.subarray(src, src + cw * 4), y * cw * 4);
+					}
+
+					const game_path = this.model_dir + '/' + base + '_c' + (r * cols + c);
+					const full = path.join(this.root, game_path + '.png');
+					await fsp.mkdir(path.dirname(full), { recursive: true });
+					await png.getBuffer().writeToFile(full);
+					this.files.push(game_path + '.png');
+					paths.push(game_path);
+				}
+			}
+		} catch (e) {
+			this.issue('texture atlas ' + file_data_id + ' not cut into cells: ' + e.message);
+			paths = null;
+		}
+
+		this.texture_paths.set(key, paths);
+		return paths;
+	}
+
+	/**
+	 * Constant scroll speed (uv per second) of a texture transform, or null.
+	 */
+	texture_scroll(transform_index) {
+		const tt = this.m2.textureTransforms?.[transform_index];
+		const track = tt?.translation;
+		if (!track?.timestamps)
+			return null;
+
+		if (tt.rotation?.timestamps?.some(t => t?.length > 1) || tt.scaling?.timestamps?.some(t => t?.length > 1))
+			this.issue('texture transform ' + transform_index + ': rotation / scaling animation not converted (scroll only)');
+
+		for (let i = 0; i < track.timestamps.length; i++) {
+			const times = track.timestamps[i];
+			if (!times || times.length < 2)
+				continue;
+
+			const a = track.values[i][0], b = track.values[i][times.length - 1];
+			const dt = (times[times.length - 1] - times[0]) / 1000;
+			if (dt <= 0)
+				continue;
+
+			const u = (b[0] - a[0]) / dt, v = (b[1] - a[1]) / dt;
+			if (Math.abs(u) > 1e-5 || Math.abs(v) > 1e-5)
+				return [u, v];
+		}
+
+		return null;
+	}
+
+	/**
+	 * Shader for the texture layers of one mesh section. Returns its name.
+	 */
+	async shader_for(skin, section_index) {
+		const m2 = this.m2;
+		const units = skin.textureUnits.filter(u => u.skinSectionIndex === section_index);
+		if (units.length === 0) {
+			this.issue('mesh section ' + section_index + ' has no texture unit: drawn with the default shader');
+			return '[nomaterial]';
+		}
+
+		const stages = [];
+		let two_sided = false;
+		for (const unit of units) {
+			const material = m2.materials?.[unit.materialIndex] ?? { flags: 0, blendingMode: 0 };
+			two_sided = two_sided || (material.flags & 0x4) !== 0;
+
+			const count = Math.max(1, unit.textureCount);
+			if (count > 1)
+				this.issue('mesh section ' + section_index + ': ' + count + ' textures combined in one draw; each becomes its own shader stage');
+
+			for (let t = 0; t < count; t++) {
+				const tex_index = m2.textureCombos[unit.textureComboIndex + t];
+				const file_data_id = this.resolve_texture(tex_index);
+				if (!(file_data_id > 0)) {
+					this.issue('mesh section ' + section_index + ': texture slot ' + tex_index + ' (type ' + m2.textureTypes[tex_index] + ') has no file');
+					continue;
+				}
+
+				const map = await this.export_texture(file_data_id);
+				if (map === null)
+					continue;
+
+				const transform = m2.textureTransformsLookup?.[unit.textureTransformComboIndex + t];
+				const scroll = transform !== undefined && transform !== 0xFFFF && transform >= 0 ? this.texture_scroll(transform) : null;
+				const uv_set = m2.textureCoordCombos?.[unit.textureCoordComboIndex + t];
+				if (uv_set === 1)
+					this.issue('mesh section ' + section_index + ': a layer uses the second UV set; the game has one UV set, the first is used');
+
+				// only the first stage of a surface may be opaque
+				let blend = material.blendingMode;
+				if (stages.length > 0 && blend < 2)
+					blend = 2;
+
+				stages.push({ map, blend, unlit: (material.flags & 0x1) !== 0, scroll, env: uv_set === 0xFFFF || uv_set === -1 });
+			}
+		}
+
+		if (stages.length === 0)
+			return '[nomaterial]';
+
+		const key = JSON.stringify([stages, two_sided]);
+		let name = this.shader_keys.get(key);
+		if (name === undefined) {
+			const base = path.posix.basename(stages[0].map).slice(0, 22);
+			name = this.model_dir + '/' + base + '_s' + this.shader_keys.size;
+			this.shader_keys.set(key, name);
+			this.shaders.push({ name, stages, two_sided });
+		}
+
+		return name;
+	}
+
+	shader_text() {
+		const out = ['// ' + this.name + ' - made by wow.export from a World of Warcraft model', ''];
+		for (const sh of this.shaders) {
+			out.push(sh.name, '{');
+			if (sh.two_sided)
+				out.push('\tcull disable');
+
+			for (const st of sh.stages) {
+				out.push('\t{', '\t\tmap ' + st.map);
+				switch (st.blend) {
+					case 1: out.push('\t\talphaFunc GE128', '\t\tdepthWrite'); break;
+					case 2: out.push('\t\tblendFunc GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA'); break;
+					case 3: out.push('\t\tblendFunc GL_ONE GL_ONE'); break;
+					case 4: out.push('\t\tblendFunc GL_SRC_ALPHA GL_ONE'); break;
+					case 5: out.push('\t\tblendFunc GL_DST_COLOR GL_ZERO'); break;
+					case 6: out.push('\t\tblendFunc GL_DST_COLOR GL_SRC_COLOR'); break;
+					case 7: out.push('\t\tblendFunc GL_ONE GL_ONE_MINUS_SRC_ALPHA'); break;
+				}
+
+				// light added to the scene is not lit itself
+				if (st.unlit || st.blend >= 3)
+					out.push('\t\trgbGen identity');
+				else
+					out.push('\t\trgbGen ' + (this.kind === 'static' ? 'vertex' : 'lightingDiffuse'));
+
+				if (st.env)
+					out.push('\t\ttcGen environment');
+
+				if (st.scroll)
+					out.push('\t\ttcMod scroll ' + st.scroll[0].toFixed(4) + ' ' + st.scroll[1].toFixed(4));
+
+				if (st.blend >= 3 && st.blend !== 5 && st.blend !== 6)
+					out.push('\t\tglow');
+
+				out.push('\t}');
+			}
+
+			out.push('}', '');
+		}
+
+		return out.join('\n');
+	}
+
+	/**
+	 * Collect the visible mesh sections in game space.
+	 */
+	async gather_meshes(skin) {
+		const m2 = this.m2;
+		const axes = this.axes, scale = this.scale;
+		const count = m2.vertices.length / 3;
+
+		const positions = new Float32Array(count * 3);
+		const normals = new Float32Array(count * 3);
+		for (let i = 0; i < count; i++) {
+			const p = mul_axes(axes, m2.vertices[i * 3], m2.vertices[i * 3 + 1], m2.vertices[i * 3 + 2]);
+			const n = mul_axes(axes, m2.normals[i * 3], m2.normals[i * 3 + 1], m2.normals[i * 3 + 2]);
+			const len = Math.hypot(n[0], n[1], n[2]) || 1;
+			for (let k = 0; k < 3; k++) {
+				positions[i * 3 + k] = p[k] * scale;
+				normals[i * 3 + k] = n[k] / len;
+			}
+		}
+
+		// the game draws the side of a triangle that turns clockwise; find out how the model is wound
+		let agreement = 0;
+		const tri_count = skin.triangles.length / 3;
+		for (let t = 0; t < tri_count; t++) {
+			const a = skin.indices[skin.triangles[t * 3]], b = skin.indices[skin.triangles[t * 3 + 1]], c = skin.indices[skin.triangles[t * 3 + 2]];
+			const ux = positions[b * 3] - positions[a * 3], uy = positions[b * 3 + 1] - positions[a * 3 + 1], uz = positions[b * 3 + 2] - positions[a * 3 + 2];
+			const vx = positions[c * 3] - positions[a * 3], vy = positions[c * 3 + 1] - positions[a * 3 + 1], vz = positions[c * 3 + 2] - positions[a * 3 + 2];
+			const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+			agreement += Math.sign(nx * normals[a * 3] + ny * normals[a * 3 + 1] + nz * normals[a * 3 + 2]);
+		}
+
+		const flip = agreement > 0;
+		this.winding = { agreement, triangles: tri_count, flipped: flip };
+
+		const meshes = [];
+		const used_names = new Set();
+		for (let mI = 0; mI < skin.subMeshes.length; mI++) {
+			if (this.geosetMask && !this.geosetMask[mI]?.checked)
+				continue;
+
+			const sub = skin.subMeshes[mI];
+			if (sub.triangleCount === 0)
+				continue;
+
+			// section-local vertices
+			const remap = new Map();
+			const indices = new Uint32Array(sub.triangleCount);
+			for (let i = 0; i < sub.triangleCount; i++) {
+				const v = skin.indices[skin.triangles[sub.triangleStart + i]];
+				let r = remap.get(v);
+				if (r === undefined) {
+					r = remap.size;
+					remap.set(v, r);
+				}
+
+				indices[i] = r;
+			}
+
+			if (flip) {
+				for (let i = 0; i + 2 < indices.length; i += 3) {
+					const tmp = indices[i + 1];
+					indices[i + 1] = indices[i + 2];
+					indices[i + 2] = tmp;
+				}
+			}
+
+			const n = remap.size;
+			const mesh = {
+				positions: new Float32Array(n * 3),
+				normals: new Float32Array(n * 3),
+				uvs: new Float32Array(n * 2),
+				boneIndices: new Uint16Array(n * 4),
+				boneWeights: new Float32Array(n * 4),
+				indices
+			};
+
+			for (const [src, dst] of remap) {
+				for (let k = 0; k < 3; k++) {
+					mesh.positions[dst * 3 + k] = positions[src * 3 + k];
+					mesh.normals[dst * 3 + k] = normals[src * 3 + k];
+				}
+
+				mesh.uvs[dst * 2] = m2.uv[src * 2];
+				mesh.uvs[dst * 2 + 1] = m2.uv[src * 2 + 1];
+				for (let k = 0; k < 4; k++) {
+					// +1: bone 0 of the exported skeleton is the added root
+					mesh.boneIndices[dst * 4 + k] = m2.boneIndices[src * 4 + k] + this.bone_offset;
+					mesh.boneWeights[dst * 4 + k] = m2.boneWeights[src * 4 + k] / 255;
+				}
+			}
+
+			const shader = await this.shader_for(skin, mI);
+			let base = slug(GeosetMapper.getGeosetName(mI, sub.submeshID), 40);
+			while (used_names.has(base))
+				base = base.slice(0, 36) + '_' + mI;
+
+			used_names.add(base);
+			meshes.push({ name: base, shader, mesh, section: mI });
+		}
+
+		return meshes;
+	}
+
+	/**
+	 * Bones and animations live in the M2 itself or in separate skeleton files
+	 * (a child skeleton holds the animations that differ from its parent's).
+	 */
+	async resolve_skeleton() {
+		const m2 = this.m2;
+		this.skel = m2;
+		this.child_skel = null;
+
+		if (m2.skeletonFileID) {
+			const skel = new SKELLoader(await core.view.casc.getFile(m2.skeletonFileID));
+			await skel.load();
+			this.skel = skel;
+
+			if (skel.parent_skel_file_id > 0) {
+				const parent = new SKELLoader(await core.view.casc.getFile(skel.parent_skel_file_id));
+				await parent.load();
+				this.skel = parent;
+				this.child_skel = skel;
+			}
+		}
+	}
+
+	/**
+	 * Skeleton in game space: an added root bone followed by the model's bones.
+	 */
+	build_bones() {
+		const m2 = this.skel;
+		const bones = [{ name: 'model_root', parent: -1, basePose: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0] }];
+		const names = new Set(['model_root']);
+
+		for (let i = 0; i < m2.bones.length; i++) {
+			const b = m2.bones[i];
+			let name = BoneMapper.get_bone_name(b.boneID, i, b.boneNameCRC);
+			if (names.has(name))
+				name = name + '_' + i;
+
+			names.add(name);
+			const p = mul_axes(this.axes, b.pivot[0], b.pivot[1], b.pivot[2]);
+			bones.push({
+				name,
+				parent: b.parentBone >= 0 && b.parentBone < m2.bones.length ? b.parentBone + 1 : 0,
+				basePose: [1, 0, 0, p[0] * this.scale, 0, 1, 0, p[1] * this.scale, 0, 0, 1, p[2] * this.scale]
+			});
+		}
+
+		return bones;
+	}
+
+	/**
+	 * The matrix (3x4, game space) that takes the parent's frame to a bone's frame at a time.
+	 */
+	bone_local(bone_index, anim_index, time_ms, out, o, source) {
+		const b = this.skel.bones[bone_index];
+		const a = (source ?? this.skel).bones[bone_index] ?? b; // where the keys are
+		const gl = (source ?? this.skel).globalLoops ?? this.m2.globalLoops ?? [];
+		const t = sample_track(a.translation, anim_index, time_ms, gl, false);
+		const q = sample_track(a.rotation, anim_index, time_ms, gl, true);
+		const s = sample_track(a.scale, anim_index, time_ms, gl, false);
+
+		if (s && (Math.abs(s[0] - 1) > 0.02 || Math.abs(s[1] - 1) > 0.02 || Math.abs(s[2] - 1) > 0.02))
+			this.scaled_bones.add(bone_index);
+
+		if (b.flags & 0x78)
+			this.billboard_bones.add(bone_index);
+
+		// T(pivot) T(t) R(q) T(-pivot), in the loader's space
+		const r = q ? quat_to_mat3(q) : [1, 0, 0, 0, 1, 0, 0, 0, 1];
+		const p = b.pivot;
+		const tx = p[0] + (t ? t[0] : 0) - (r[0] * p[0] + r[1] * p[1] + r[2] * p[2]);
+		const ty = p[1] + (t ? t[1] : 0) - (r[3] * p[0] + r[4] * p[1] + r[5] * p[2]);
+		const tz = p[2] + (t ? t[2] : 0) - (r[6] * p[0] + r[7] * p[1] + r[8] * p[2]);
+
+		// into game space: C R C^T and scale * C t
+		const c = this.axes;
+		const cr = new Array(9);
+		for (let i = 0; i < 3; i++) {
+			for (let j = 0; j < 3; j++)
+				cr[i * 3 + j] = c[i * 3] * r[j] + c[i * 3 + 1] * r[3 + j] + c[i * 3 + 2] * r[6 + j];
+		}
+
+		for (let i = 0; i < 3; i++) {
+			for (let j = 0; j < 3; j++)
+				out[o + i * 4 + j] = cr[i * 3] * c[j * 3] + cr[i * 3 + 1] * c[j * 3 + 1] + cr[i * 3 + 2] * c[j * 3 + 2];
+		}
+
+		const ct = mul_axes(c, tx, ty, tz);
+		out[o + 3] = ct[0] * this.scale;
+		out[o + 7] = ct[1] * this.scale;
+		out[o + 11] = ct[2] * this.scale;
+	}
+
+	/**
+	 * Sample the chosen sequences into frames. Returns { frames, numFrames, entries }.
+	 */
+	async build_animations(num_bones) {
+		const m2 = this.skel;
+		const anims = m2.animations ?? [];
+
+		// first variation of every animation id
+		const by_id = new Map();
+		anims.forEach((a, i) => {
+			if (a.variationIndex === 0 && !by_id.has(a.id))
+				by_id.set(a.id, i);
+		});
+
+		// alias sequences point at the real one
+		const resolve = (i) => {
+			let guard = 0;
+			while ((anims[i].flags & 0x40) && anims[i].aliasNext !== i && guard++ < 8)
+				i = anims[i].aliasNext;
+
+			return i;
+		};
+
+		const sequences = []; // { index, start, count, names: [], loop }
+		const seq_of_index = new Map();
+		const add_sequence = (anim_index) => {
+			anim_index = resolve(anim_index);
+			let seq = seq_of_index.get(anim_index);
+			if (seq === undefined) {
+				const duration = anims[anim_index].duration;
+				seq = { index: anim_index, id: anims[anim_index].id, count: Math.max(1, Math.round(duration / FRAME_MS)), names: [], duration };
+				seq_of_index.set(anim_index, seq);
+				sequences.push(seq);
+			}
+
+			return seq;
+		};
+
+		const skipped = [];
+		for (const [id_text, names] of Object.entries(ANIMATION_MAP)) {
+			const id = Number(id_text);
+			let source = by_id.get(id);
+			if (source === undefined && by_id.has(ANIMATION_FALLBACK[id])) {
+				source = by_id.get(ANIMATION_FALLBACK[id]);
+				this.issue('animation ' + id + ' missing: ' + names[0] + ' plays animation ' + ANIMATION_FALLBACK[id] + ' instead');
+			}
+
+			if (source === undefined) {
+				skipped.push(names[0]);
+				continue;
+			}
+
+			const seq = add_sequence(source);
+			seq.names.push(...names.map(n => ({ name: n, loop: !NO_LOOP.has(id) })));
+		}
+
+		if (skipped.length > 0)
+			this.issue('no source animation for: ' + skipped.join(', '));
+
+		const not_exported = [...by_id.keys()].filter(id => !(id in ANIMATION_MAP));
+		if (not_exported.length > 0)
+			this.issue(not_exported.length + ' animation ids have no Jedi Academy counterpart and were not exported: ' + not_exported.slice(0, 40).join(', ') + (not_exported.length > 40 ? ', ...' : ''));
+
+		// frame 0 is the rest pose (the game shows it when an animation is missing)
+		let total = 1;
+		for (const seq of sequences) {
+			seq.start = total;
+			total += seq.count;
+		}
+
+		const frames = new Float32Array(total * num_bones * 12);
+		const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+		for (let f = 0; f < total; f++)
+			frames.set(identity, f * num_bones * 12); // the added root never moves
+
+		for (let b = 1; b < num_bones; b++)
+			frames.set(identity, b * 12);
+
+		for (const seq of sequences) {
+			// keys: the child skeleton's own version of the animation when it has one
+			let source = m2, source_index = seq.index;
+			const child = this.child_skel;
+			if (child) {
+				const ci = (child.animations ?? []).findIndex(a => a.id === anims[seq.index].id && a.variationIndex === anims[seq.index].variationIndex);
+				const has_file = ci >= 0 && (child.animFileIDs ?? []).some(e => e.animID === anims[seq.index].id && e.subAnimID === anims[seq.index].variationIndex && e.fileDataID > 0);
+				if (has_file) {
+					source = child;
+					source_index = ci;
+				}
+			}
+
+			try {
+				await source.loadAnimsForIndex?.(source_index);
+			} catch (e) {
+				this.issue('animation ' + seq.id + ': its .anim file could not be loaded (' + e.message + ')');
+			}
+
+			for (let f = 0; f < seq.count; f++) {
+				const time = seq.count > 1 ? f * seq.duration / seq.count : 0;
+				const base = (seq.start + f) * num_bones * 12;
+				for (let b = 0; b < m2.bones.length; b++)
+					this.bone_local(b, source_index, time, frames, base + (b + 1) * 12, source);
+			}
+		}
+
+		return { frames, numFrames: total, sequences };
+	}
+
+	animation_cfg(sequences) {
+		const out = ['// ' + this.name + ' - made by wow.export', '// name\t\tfirst frame\tframes\tloop frames\tfps', ''];
+		for (const seq of sequences) {
+			for (const n of seq.names)
+				out.push(n.name + '\t' + seq.start + '\t' + seq.count + '\t' + (n.loop ? 0 : -1) + '\t' + Math.round(1000 / FRAME_MS));
+		}
+
+		return out.join('\n') + '\n';
+	}
+
+	/**
+	 * Run the export.
+	 * @param {string} root folder that becomes the pk3 content
+	 * @param {object} opts { kind, scale, name, fileName }
+	 */
+	async export(root, opts = {}) {
+		const m2 = this.m2;
+		await m2.load();
+		const skin = await m2.getSkin(0);
+
+		await this.resolve_skeleton();
+		const skel = this.skel;
+
+		this.root = root;
+		this.name = slug(opts.name ?? path.basename(opts.fileName ?? 'model', '.m2'));
+		this.kind = opts.kind && opts.kind !== 'auto' ? opts.kind : JAExporter.detect_kind(opts.fileName, m2);
+		this.scale = opts.scale ?? 30;
+		this.axes = this.kind === 'weapon' ? AXES_WEAPON : AXES_DEFAULT;
+		this.texture_paths = new Map();
+		this.shader_keys = new Map();
+		this.shaders = [];
+		this.scaled_bones = new Set();
+		this.billboard_bones = new Set();
+
+		if (this.kind === 'skeletal' && skel.bones.length + 1 > MAX_BONES_NICJK) {
+			this.issue('the skeleton has ' + skel.bones.length + ' bones, more than the ' + MAX_BONES_NICJK + ' the engine takes: exported as a static model');
+			this.kind = 'static';
+		}
+
+		this.model_dir = this.kind === 'weapon' ? 'models/weapons2/wow_' + this.name
+			: this.kind === 'skeletal' ? 'models/players/wow_' + this.name
+				: 'models/map_objects/wow/' + this.name;
+
+		// bone index stored per vertex: skeletal models gain a root bone in front
+		this.bone_offset = this.kind === 'skeletal' ? 1 : 0;
+
+		const meshes = await this.gather_meshes(skin);
+		if (meshes.length === 0)
+			throw new Error('The model has no visible mesh sections');
+
+		const result = { kind: this.kind, name: this.name };
+
+		if (this.kind === 'static') {
+			const surfaces = [];
+			for (const m of meshes) {
+				const parts = JA.split_mesh({ ...m.mesh, boneIndices: undefined, boneWeights: undefined });
+				parts.forEach((p, i) => surfaces.push({ ...p, name: (parts.length > 1 ? m.name.slice(0, 56) + '_' + i : m.name), shader: m.shader }));
+			}
+
+			if (skel.bones.some(b => b.translation?.timestamps?.some(t => t?.length > 1) || b.rotation?.timestamps?.some(t => t?.length > 1)))
+				this.issue('the model has bone animation; a static model keeps the rest pose only');
+
+			const model_path = this.model_dir + '.md3';
+			await this.write_file(model_path, JA.write_md3({ name: model_path, surfaces, tags: [] }));
+			result.model = model_path;
+			result.surfaces = surfaces.length;
+		} else if (this.kind === 'weapon') {
+			const surfaces = [];
+			let min_z = Infinity, max_z = -Infinity;
+			for (const m of meshes) {
+				const parts = JA.split_mesh({ ...m.mesh, boneIndices: undefined, boneWeights: undefined });
+				parts.forEach((p, i) => surfaces.push({ ...p, name: 'w_' + (parts.length > 1 ? m.name.slice(0, 52) + '_' + i : m.name), shader: m.shader, bone: 0 }));
+				for (let i = 2; i < m.mesh.positions.length; i += 3) {
+					min_z = Math.min(min_z, m.mesh.positions[i]);
+					max_z = Math.max(max_z, m.mesh.positions[i]);
+				}
+			}
+
+			// blade: from a fifth of the way up to the tip, along +z (a blade tag's x axis points backwards along the blade)
+			const blade_start = Math.max(0, max_z * 0.2);
+			const blade_length = Math.max(1, max_z - blade_start);
+			surfaces.push({ ...JA.bolt_triangle([0, 0, blade_start], [0, 0, -1], [0, 1, 0]), name: '*blade1', bone: 0 });
+
+			if (skel.bones.some(b => b.translation?.timestamps?.some(t => t?.length > 1) || b.rotation?.timestamps?.some(t => t?.length > 1)))
+				this.issue('the weapon has bone animation; a saber hilt is rigid, so moving parts keep the rest pose');
+
+			const model_path = this.model_dir + '/saber_w.glm';
+			await this.write_file(model_path, JA.write_glm({ name: model_path, animName: '*default', numBones: 1, surfaces }));
+
+			const sab_name = 'wow_' + this.name;
+			result.model = model_path;
+			result.surfaces = surfaces.length;
+			result.saber = { name: sab_name, bladeStart: blade_start, bladeLength: blade_length, min_z, max_z };
+			this.saber = result.saber;
+		} else {
+			const bones = this.build_bones();
+			if (bones.length > MAX_BONES_STOCK)
+				this.issue('the skeleton has ' + bones.length + ' bones: more than the ' + MAX_BONES_STOCK + ' of the original game, NicJK is needed');
+
+			const surfaces = [];
+			for (const m of meshes) {
+				const parts = JA.split_mesh(m.mesh);
+				parts.forEach((p, i) => surfaces.push({ ...p, name: (parts.length > 1 ? m.name.slice(0, 56) + '_' + i : m.name), shader: m.shader }));
+			}
+
+			// attachment points become bolts on their bone
+			for (const att of skel.attachments ?? m2.attachments ?? []) {
+				if (att.bone >= skel.bones.length)
+					continue;
+
+				const p = mul_axes(this.axes, att.position[0], att.position[2], -att.position[1]);
+				surfaces.push({ ...JA.bolt_triangle([p[0] * this.scale, p[1] * this.scale, p[2] * this.scale], [1, 0, 0], [0, 1, 0]), name: '*att_' + att.id, bone: att.bone + 1 });
+			}
+
+			const anim = await this.build_animations(bones.length);
+			const gla_name = this.model_dir + '/model';
+			const gla = JA.write_gla({ name: gla_name, bones, frames: anim.frames, numFrames: anim.numFrames });
+			if (gla.clipped > 0)
+				this.issue(gla.clipped + ' bone translations were outside the 512 unit range of the skeleton format and were clipped');
+
+			if (this.scaled_bones.size > 0)
+				this.issue(this.scaled_bones.size + ' bones are scaled by their animation; the skeleton format has no bone scale, so they keep their size');
+
+			if (this.billboard_bones.size > 0)
+				this.issue(this.billboard_bones.size + ' bones always face the camera in WoW; in the game they keep their animated direction');
+
+			const model_path = this.model_dir + '/model.glm';
+			await this.write_file(model_path, JA.write_glm({ name: model_path, animName: gla_name, numBones: bones.length, surfaces }));
+			await this.write_file(gla_name + '.gla', gla.data);
+			await this.write_file(this.model_dir + '/animation.cfg', this.animation_cfg(anim.sequences));
+			await this.write_file(this.model_dir + '/model_default.skin', surfaces.filter(s => !(s.flags & JA.G2SURFACEFLAG_ISBOLT)).map(s => s.name + ',' + s.shader).join('\n') + '\n');
+
+			const height = meshes.reduce((h, m) => { for (let i = 2; i < m.mesh.positions.length; i += 3) h = Math.max(h, m.mesh.positions[i]); return h; }, 0);
+			const npc = [
+				'wow_' + this.name,
+				'{',
+				'\tplayerModel\twow_' + this.name,
+				'\theight\t\t' + Math.max(16, Math.round(height)),
+				'\tcrouchheight\t' + Math.max(12, Math.round(height * 0.6)),
+				'\twidth\t\t' + Math.max(8, Math.round(height * 0.25)),
+				'\tclass\t\tCLASS_PRISONER',
+				'\tplayerTeam\tNPCTEAM_NEUTRAL',
+				'\tenemyTeam\tNPCTEAM_NEUTRAL',
+				'\thealth\t\t100',
+				'\twalkSpeed\t55',
+				'\trunSpeed\t200',
+				'}',
+				''
+			].join('\n');
+			await this.write_file('ext_data/npcs/wow_' + this.name + '.npc', npc);
+
+			result.model = model_path;
+			result.skeleton = gla_name + '.gla';
+			result.bones = bones.length;
+			result.frames = anim.numFrames;
+			result.surfaces = surfaces.length;
+			result.animations = anim.sequences.map(s => ({ wowAnimation: s.id, firstFrame: s.start, frames: s.count, names: s.names.map(n => n.name) }));
+			result.npc = 'wow_' + this.name;
+		}
+
+		// particle and ribbon emitters
+		const fx = convert_effects(m2, {
+			name: this.name,
+			kind: this.kind,
+			axes: this.axes,
+			scale: this.scale,
+			resolve_texture: (i) => this.resolve_texture(i),
+			export_texture: (id) => this.export_texture(id),
+			export_texture_cells: (id, rows, cols) => this.export_texture_cells(id, rows, cols),
+			origin: this.kind === 'weapon' ? [0, 0, this.saber.bladeStart] : [0, 0, 0],
+			issue: (t) => this.issue(t)
+		});
+
+		const effects = await fx;
+		for (const f of effects.files)
+			await this.write_file(f.path, f.data);
+
+		for (const sh of effects.shaders)
+			this.fx_shaders = (this.fx_shaders ?? []).concat(sh);
+
+		result.effects = effects.summary;
+
+		if (this.kind === 'weapon') {
+			const s = this.saber;
+			const sab = [
+				s.name,
+				'{',
+				'\tname\t\t"' + this.name + '"',
+				'\tsaberType\tSABER_SINGLE',
+				'\tsaberModel\t"' + result.model + '"',
+				'\tsaberLength\t' + Math.round(s.bladeLength),
+				'\tsaberRadius\t1.5',
+				'\tnoBlade\t\t1',
+				'\tnoDlight\t1',
+				'\tnoWallMarks\t1',
+				'\tnoClashFlare\t1',
+				'\ttrailStyle\t2',
+				'\tsaberStyle\tmedium'
+			];
+
+			if (effects.bladeEffect)
+				sab.push('\tbladeEffect\t"' + effects.bladeEffect + '"');
+
+			sab.push('}', '');
+			await this.write_file('ext_data/sabers/' + s.name + '.sab', sab.join('\n'));
+		}
+
+		let shader_text = this.shader_text();
+		if (this.fx_shaders?.length)
+			shader_text += '\n' + this.fx_shaders.join('\n');
+
+		await this.write_file('shaders/wow_' + this.name + '.shader', shader_text);
+
+		result.winding = this.winding;
+		result.scale = this.scale;
+		result.files = this.files;
+		result.issues = this.issues;
+		await this.write_file('wow_' + this.name + '_report.json', JSON.stringify(result, null, '\t'));
+		return result;
+	}
+}
+
+module.exports = JAExporter;

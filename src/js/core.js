@@ -308,7 +308,8 @@ const makeNewView = () => {
 			{ label: 'Export PNG', value: 'PNG' },
 			{ label: 'Export Minimap Tiles', value: 'MINIMAP' },
 			{ label: 'Export Raw', value: 'RAW' },
-			{ label: 'Export Heightmaps', value: 'HEIGHTMAPS' }
+			{ label: 'Export Heightmaps', value: 'HEIGHTMAPS' },
+			{ label: 'Export Jedi Academy Map', value: 'JA' }
 		],
 		menuButtonTextureQuality: [
 			{ label: 'Alpha Maps', value: -1 },
@@ -339,6 +340,7 @@ const makeNewView = () => {
 			{ label: 'Export STL', value: 'STL' },
 			{ label: 'Export glTF', value: 'GLTF' },
 			{ label: 'Export GLB', value: 'GLB' },
+			{ label: 'Export Jedi Academy', value: 'JA' },
 			{ label: 'Export M2 / WMO (Raw)', value: 'RAW' },
 			{ label: 'Export PNG (3D Preview)', value: 'PNG' },
 			{ label: 'Copy to Clipboard (3D Preview)', value: 'CLIPBOARD' },
@@ -355,6 +357,7 @@ const makeNewView = () => {
 			{ label: 'Export STL', value: 'STL' },
 			{ label: 'Export glTF', value: 'GLTF' },
 			{ label: 'Export GLB', value: 'GLB' },
+			{ label: 'Export Jedi Academy', value: 'JA' },
 			{ label: 'Export M2 / WMO (Raw)', value: 'RAW' },
 			{ label: 'Export PNG (3D Preview)', value: 'PNG' },
 			{ label: 'Copy to Clipboard (3D Preview)', value: 'CLIPBOARD' },
@@ -364,6 +367,7 @@ const makeNewView = () => {
 			{ label: 'Export STL', value: 'STL' },
 			{ label: 'Export glTF', value: 'GLTF' },
 			{ label: 'Export GLB', value: 'GLB' },
+			{ label: 'Export Jedi Academy', value: 'JA' },
 			{ label: 'Export M2 / WMO (Raw)', value: 'RAW' },
 			{ label: 'Export PNG (3D Preview)', value: 'PNG' },
 			{ label: 'Copy to Clipboard (3D Preview)', value: 'CLIPBOARD' },

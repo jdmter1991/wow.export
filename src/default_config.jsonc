@@ -69,6 +69,11 @@
 	"modelViewerShowRibbons": true,
 	"modelViewerMaxParticles": 4096,
 	"modelsExportEffects": true,
+	"jaExportKind": "auto", // auto, static, weapon or skeletal
+	"jaExportScale": 30, // game units per WoW yard
+	"jaMapCompiler": "", // path of duracrete.exe / q3map2.exe; empty = write the .map only
+	"jaMapLight": true,
+	"jaMapSolidDoodads": false,
 	"modelViewerShowTextures": true,
 	"modelViewerNearClip": 0.01,
 	"modelViewerFarClip": 2000,

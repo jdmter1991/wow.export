@@ -100,6 +100,14 @@ class GLTFWriter {
 	}
 
 	/**
+	 * Set the M2 blend mode per material name (0 opaque, 1 alpha key, 2 alpha, 3/4 additive, ...).
+	 * @param {Map<string, number>} blend_modes
+	 */
+	setMaterialBlendModes(blend_modes) {
+		this.material_blend_modes = blend_modes;
+	}
+
+	/**
 	 * Set the texture buffers for embedding in GLB.
 	 * @param {Map} texture_buffers
 	 */
@@ -931,7 +939,7 @@ class GLTFWriter {
 			}
 
 			root.textures.push({ source: imageIndex });
-			root.materials.push({
+			const gltf_material = {
 				name: path.basename(texFile.matName, path.extname(texFile.matName)),
 				emissiveFactor: [0, 0, 0],
 				pbrMetallicRoughness: {
@@ -940,7 +948,23 @@ class GLTFWriter {
 					},
 					metallicFactor: 0
 				}
-			});
+			};
+
+			// glTF has no additive blending: mark the material as blended and keep the
+			// original mode in extras so an importer can rebuild it
+			const blend_mode = this.material_blend_modes?.get(texFile.matName);
+			if (blend_mode !== undefined) {
+				if (blend_mode === 1) {
+					gltf_material.alphaMode = 'MASK';
+					gltf_material.alphaCutoff = 0.5;
+				} else if (blend_mode >= 2) {
+					gltf_material.alphaMode = 'BLEND';
+				}
+
+				gltf_material.extras = { wowBlendMode: blend_mode };
+			}
+
+			root.materials.push(gltf_material);
 
 			materialMap.set(texFile.matName, materialIndex);
 		}

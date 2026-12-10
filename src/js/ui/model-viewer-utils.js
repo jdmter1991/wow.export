@@ -17,6 +17,8 @@ const M2RendererGL = require('../3D/renderers/M2RendererGL');
 const M3RendererGL = require('../3D/renderers/M3RendererGL');
 const M2Exporter = require('../3D/exporters/M2Exporter');
 const M3Exporter = require('../3D/exporters/M3Exporter');
+const M2Loader = require('../3D/loaders/M2Loader');
+const JAExporter = require('../3D/exporters/JAExporter');
 
 const WMORendererGL = require('../3D/renderers/WMORendererGL');
 const WMOExporter = require('../3D/exporters/WMOExporter');
@@ -432,6 +434,27 @@ const export_model = async (options) => {
 			}
 
 			break;
+
+		case 'JA': {
+			// Jedi Academy: a pk3-style folder next to where the model would be exported
+			if (model_type !== MODEL_TYPE_M2)
+				throw new Error('Jedi Academy export handles M2 models only for now');
+
+			const ja_root = ExportHelper.replaceExtension(final_export_path, '') + '_ja';
+			mark_file_name = ExportHelper.getRelativeExport(ja_root);
+
+			const m2 = new M2Loader(data);
+			const ja = new JAExporter(m2, { fileDataID: file_data_id, variantTextures: variant_textures, geosetMask: geoset_mask });
+			const ja_result = await ja.export(ja_root, {
+				fileName: file_name,
+				kind: core.view.config.jaExportKind,
+				scale: core.view.config.jaExportScale
+			});
+
+			core.view.jaExportLast = ja_result;
+			await export_paths?.writeLine('M2_JA:' + ja_root);
+			break;
+		}
 
 		default:
 			throw new Error('Unexpected model export format: ' + format);

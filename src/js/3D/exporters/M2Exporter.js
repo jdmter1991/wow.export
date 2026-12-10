@@ -368,6 +368,7 @@ class M2Exporter {
 
 		gltf.setTextureMap(textureMap);
 
+		const blend_modes = new Map();
 		for (let mI = 0, mC = skin.subMeshes.length; mI < mC; mI++) {
 			// Skip geosets that are not enabled.
 			if (this.geosetMask && !this.geosetMask[mI]?.checked)
@@ -393,8 +394,15 @@ class M2Exporter {
 					matName = textureMap.get(dataTextureKey).matName;
 			}
 
+			// a texture drawn with several blend modes keeps the most opaque one
+			const blend_mode = texUnit ? this.m2.materials?.[texUnit.materialIndex]?.blendingMode : undefined;
+			if (matName !== undefined && blend_mode !== undefined)
+				blend_modes.set(matName, Math.min(blend_mode, blend_modes.get(matName) ?? blend_mode));
+
 			gltf.addMesh(GeosetMapper.getGeosetName(mI, mesh.submeshID), indices, matName);
 		}
+
+		gltf.setMaterialBlendModes(blend_modes);
 
 		// add equipment models for GLTF export
 		if (this.equipmentModelsGLTF && this.equipmentModelsGLTF.length > 0) {
@@ -433,6 +441,36 @@ class M2Exporter {
 			const entry = textureMap?.get?.(textures[i].fileDataID);
 			if (entry?.matPathRelative)
 				texture_files.set(i, entry.matPathRelative);
+		}
+
+		// effect textures that were not written as files (GLB embeds only what the mesh
+		// uses, and emitters often have textures of their own): write them next to the model
+		if (core.view.config.modelsExportTextures) {
+			const used = new Set();
+			for (const p of this.m2.effects?.particles ?? [])
+				p.textures.forEach(t => used.add(t));
+
+			for (const r of this.m2.effects?.ribbons ?? [])
+				r.textureIndices.forEach(t => used.add(t));
+
+			const ext_len = path.extname(out).length;
+			for (const index of used) {
+				const file_data_id = textures[index]?.fileDataID;
+				if (texture_files.has(index) || !(file_data_id > 0))
+					continue;
+
+				try {
+					const tex_path = out.slice(0, out.length - ext_len) + '_fx_' + file_data_id + '.png';
+					if (core.view.config.overwriteFiles || !await generics.fileExists(tex_path)) {
+						const blp = new BLPFile(await core.view.casc.getFile(file_data_id));
+						await blp.saveToPNG(tex_path, 0b1111);
+					}
+
+					texture_files.set(index, path.basename(tex_path));
+				} catch (e) {
+					log.write('Failed to export effect texture %d: %s', file_data_id, e.message);
+				}
+			}
 		}
 
 		const data = build_effects_export(this.m2, {

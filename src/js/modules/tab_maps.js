@@ -11,6 +11,7 @@ const db2 = require('../casc/db2');
 const BLPFile = require('../casc/blp');
 const WDTLoader = require('../3D/loaders/WDTLoader');
 const ADTExporter = require('../3D/exporters/ADTExporter');
+const JAMapBuilder = require('../3D/exporters/JAMapBuilder');
 const ADTLoader = require('../3D/loaders/ADTLoader');
 const ExportHelper = require('../casc/export-helper');
 const WMOExporter = require('../3D/exporters/WMOExporter');
@@ -637,6 +638,52 @@ module.exports = {
 				await this.export_selected_minimap_tiles();
 			else if (format === 'HEIGHTMAPS')
 				await this.export_selected_map_as_heightmaps();
+			else if (format === 'JA')
+				await this.export_selected_map_as_ja();
+		},
+
+		/**
+		 * Jedi Academy map: export the selected tiles as OBJ (terrain with baked
+		 * textures, buildings, doodads), then build a .map from them and compile it.
+		 */
+		async export_selected_map_as_ja() {
+			const core = this.$core;
+			const config = core.view.config;
+
+			if (core.view.mapViewerSelection.length === 0)
+				return core.setToast('error', 'No tiles selected; hold shift and click on a map tile to select it.', null, -1);
+
+			if (!(config.exportMapQuality > 0))
+				return core.setToast('error', 'A Jedi Academy map needs baked terrain textures: pick a texture size (not Alpha Maps / None) as the terrain texture quality.', null, -1);
+
+			await this.export_selected_map();
+
+			const dir = ExportHelper.getExportPath(path.join('maps', selected_map_dir));
+			core.setToast('progress', 'Building the Jedi Academy map from the exported tiles...', null, -1, false);
+
+			try {
+				const builder = new JAMapBuilder(dir, 'wow_' + selected_map_dir, {
+					scale: config.jaExportScale,
+					solidDoodads: config.jaMapSolidDoodads,
+					log: (text) => log.write(text)
+				});
+
+				const report = await builder.build();
+				core.view.jaExportLast = report;
+
+				let compiled = '';
+				if (config.jaMapCompiler) {
+					core.setToast('progress', 'Compiling the Jedi Academy map (this can take a while)...', null, -1, false);
+					const res = await builder.compile(config.jaMapCompiler, { light: config.jaMapLight });
+					report.bsp = res.bsp;
+					compiled = ' and compiled';
+				}
+
+				core.setToast('success', util.format('Jedi Academy map built%s: %d tiles, %d buildings, %d doodads (%d notes in the report)', compiled, report.stats.tiles, report.stats.wmo, report.stats.m2, report.issues.length), { 'Open folder': () => nw.Shell.openItem(builder.out) }, -1);
+			} catch (e) {
+				log.write('Jedi Academy map build failed: %s', e.stack ?? e.message);
+				core.setToast('error', 'Jedi Academy map build failed: ' + e.message, { 'View Log': () => log.openRuntimeLog() }, -1);
+			}
 		},
 
 		async export_selected_map() {

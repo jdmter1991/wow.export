@@ -433,9 +433,73 @@ def find_sidecar(model_path):
     return path if os.path.isfile(path) else None
 
 
+def _set_blended(mat):
+    # names differ between Blender versions; set what exists
+    for attr_name, value in (('blend_method', 'BLEND'), ('shadow_method', 'NONE'), ('surface_render_method', 'BLENDED')):
+        try:
+            setattr(mat, attr_name, value)
+        except (AttributeError, TypeError):
+            pass
+
+
+def apply_gltf_blend_modes(objects):
+    """glTF cannot say "additive". The exporter stores the M2 blend mode in the material
+    extras (wowBlendMode); rebuild additive materials as unlit light added to the background.
+    Returns the number of materials changed."""
+    changed = 0
+    seen = set()
+    for obj in objects:
+        if obj.type != 'MESH':
+            continue
+
+        for slot in obj.material_slots:
+            mat = slot.material
+            if mat is None or mat.name in seen:
+                continue
+
+            seen.add(mat.name)
+            blend = mat.get('wowBlendMode')
+            if blend not in (3, 4) or mat.get('wow_blend_applied') or not mat.use_nodes:
+                continue
+
+            nt = mat.node_tree
+            tex = next((n for n in nt.nodes if n.type == 'TEX_IMAGE' and n.image is not None), None)
+            out = next((n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL'), None)
+            if tex is None or out is None:
+                continue
+
+            emission = nt.nodes.new('ShaderNodeEmission')
+            emission.location = (tex.location.x + 350, tex.location.y + 300)
+            nt.links.new(tex.outputs['Color'], emission.inputs['Color'])
+            if blend == 4:
+                # "add" weights the colour by the texture alpha, "no alpha add" does not
+                nt.links.new(tex.outputs['Alpha'], emission.inputs['Strength'])
+
+            transparent = nt.nodes.new('ShaderNodeBsdfTransparent')
+            transparent.location = (emission.location.x, emission.location.y - 140)
+            add = nt.nodes.new('ShaderNodeAddShader')
+            add.location = (emission.location.x + 220, emission.location.y)
+            nt.links.new(emission.outputs['Emission'], add.inputs[0])
+            nt.links.new(transparent.outputs['BSDF'], add.inputs[1])
+            nt.links.new(add.outputs['Shader'], out.inputs['Surface'])
+
+            _set_blended(mat)
+            mat.use_backface_culling = False
+            mat['wow_blend_applied'] = True
+            changed += 1
+
+    return changed
+
+
 def import_for_model(model_path, objects, report=None):
     """Build effects for a model that was just imported, when it has a sidecar.
     `objects` are the objects the import created."""
+    try:
+        apply_gltf_blend_modes(objects)
+    except Exception as e:
+        if report:
+            report({'WARNING'}, 'Additive materials not rebuilt: %s' % e)
+
     sidecar = find_sidecar(model_path)
     if sidecar is None:
         return None
