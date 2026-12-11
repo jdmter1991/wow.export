@@ -561,13 +561,18 @@ const write_gla = (gla) => {
 		for (let k = 0; k < 12; k++)
 			w.f32(m[k]);
 
-		// inverse of a rotation + translation
+		// the full inverse (the game's own skeleton has scaled base poses: rotation x 0.64)
+		const m00 = m[0], m01 = m[1], m02 = m[2], m10 = m[4], m11 = m[5], m12 = m[6], m20 = m[8], m21 = m[9], m22 = m[10];
+		const det = m00 * (m11 * m22 - m12 * m21) - m01 * (m10 * m22 - m12 * m20) + m02 * (m10 * m21 - m11 * m20) || 1;
+		const r3 = [
+			(m11 * m22 - m12 * m21) / det, (m02 * m21 - m01 * m22) / det, (m01 * m12 - m02 * m11) / det,
+			(m12 * m20 - m10 * m22) / det, (m00 * m22 - m02 * m20) / det, (m02 * m10 - m00 * m12) / det,
+			(m10 * m21 - m11 * m20) / det, (m01 * m20 - m00 * m21) / det, (m00 * m11 - m01 * m10) / det
+		];
 		const inv = new Float32Array(12);
 		for (let r = 0; r < 3; r++) {
-			for (let c = 0; c < 3; c++)
-				inv[r * 4 + c] = m[c * 4 + r];
-
-			inv[r * 4 + 3] = -(m[r] * m[3] + m[4 + r] * m[7] + m[8 + r] * m[11]);
+			inv[r * 4] = r3[r * 3]; inv[r * 4 + 1] = r3[r * 3 + 1]; inv[r * 4 + 2] = r3[r * 3 + 2];
+			inv[r * 4 + 3] = -(r3[r * 3] * m[3] + r3[r * 3 + 1] * m[7] + r3[r * 3 + 2] * m[11]);
 		}
 
 		for (let k = 0; k < 12; k++)

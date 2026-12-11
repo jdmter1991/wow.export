@@ -128,11 +128,12 @@ const read_gla_skeleton = (buf) => {
 	for (let i = 0; i < num_bones; i++) {
 		const o = 100 + buf.readInt32LE(100 + i * 4);
 		const name = buf.toString('latin1', o, o + 64).split('\0')[0];
+		const flags = buf.readUInt32LE(o + 64);
 		const parent = buf.readInt32LE(o + 68);
 		const base = [];
 		for (let k = 0; k < 12; k++)
 			base.push(buf.readFloatLE(o + 72 + k * 4));
-		bones.push({ name, parent, base });
+		bones.push({ name, flags, parent, base });
 	}
 
 	return { name: buf.toString('latin1', 8, 72).split('\0')[0], scale: buf.readFloatLE(72), bones };
@@ -499,7 +500,119 @@ const build_fit = (wow_bones, ja) => {
 		return out;
 	};
 
-	return { transform, rotate, ja_bone, retarget, issues, scale: g };
+	// ---- the character's own proportions on the game's bones ----
+	// The mesh keeps its WoW shape (only the overall size changes, standing where the game's pelvis stands); the game's
+	// bones get their joints where his WoW joints are (a skeleton file of his own). Bones without a WoW counterpart keep
+	// their place relative to their parent.
+	const off = root !== undefined ? [ja_pelvis[0] - g * wow_bones[root].joint[0], ja_pelvis[1] - g * wow_bones[root].joint[1], 0] : [0, 0, 0];
+	const T = (p) => [g * p[0] + off[0], g * p[1] + off[1], g * p[2] + off[2]];
+	const n_ja = ja.bones.length;
+	const B = new Array(n_ja), Rj = new Array(n_ja);
+	for (const j of order) {
+		const b = source[j], parent = ja.bones[j].parent;
+		if (b >= 0) {
+			B[j] = T(wow_bones[b].joint);
+			Rj[j] = (fits.get(owner[b]) ?? torso).R;
+		} else {
+			B[j] = parent >= 0 ? [0, 1, 2].map(k => B[parent][k] + ja_joints[j][k] - ja_joints[parent][k]) : ja_joints[j].slice();
+			Rj[j] = parent >= 0 ? Rj[parent] : IDENTITY;
+		}
+	}
+
+	// world matrices (12 floats, bind -> posed) to frames relative to the parent (the root keeps the given root frame)
+	const to_frames = (M, root_frame) => {
+		const out = new Float32Array(n_ja * 12);
+		for (let j = 0; j < n_ja; j++) {
+			const parent = ja.bones[j].parent;
+			if (parent < 0) {
+				out.set(root_frame, j * 12);
+				continue;
+			}
+
+			const a = M[parent], m = M[j];
+			const rt = transpose([a[0], a[1], a[2], a[4], a[5], a[6], a[8], a[9], a[10]]);
+			const r = mat_mul(rt, [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]]);
+			const t = mat_vec(rt, [m[3] - a[3], m[7] - a[7], m[11] - a[11]]);
+			out.set([r[0], r[1], r[2], t[0], r[3], r[4], r[5], t[1], r[6], r[7], r[8], t[2]], j * 12);
+		}
+
+		return out;
+	};
+	const pack = (W, P) => [W[0], W[1], W[2], P[0], W[3], W[4], W[5], P[1], W[6], W[7], W[8], P[2]];
+
+	/**
+	 * The game's own animation on his proportions: every bone turns as the game's does (from his rest direction to the
+	 * game's: the fit's turn first), his limbs keep their length.
+	 * @param {(j: number) => { Q: number[], P: number[] }} stock the game bone's world turn and posed joint (game bind space)
+	 */
+	const retarget_ja = (stock, root_frame) => {
+		const M = new Array(n_ja), W = new Array(n_ja), P = new Array(n_ja);
+		for (const j of order) {
+			const parent = ja.bones[j].parent;
+			const s = stock(j);
+			W[j] = mat_mul(s.Q, Rj[j]);
+			if (parent < 0)
+				P[j] = B[j];
+			else if (ja.bones[j].name === 'pelvis')
+				P[j] = [0, 1, 2].map(k => B[j][k] + (s.P[k] - ja_joints[j][k]) * (B[j][2] / Math.max(1e-3, ja_joints[j][2])));
+			else {
+				const r = mat_vec(W[parent], sub(B[j], B[parent]));
+				P[j] = [P[parent][0] + r[0], P[parent][1] + r[1], P[parent][2] + r[2]];
+			}
+
+			const wj = mat_vec(W[j], B[j]);
+			M[j] = pack(W[j], [P[j][0] - wj[0], P[j][1] - wj[1], P[j][2] - wj[2]]);
+		}
+		const frames = to_frames(M, root_frame);
+		frames.world = M; // (bind -> posed per bone, below the root)
+		return frames;
+	};
+
+	/**
+	 * WoW's own animation, exactly as WoW skins him.
+	 * @param {(bone: number) => { R: number[], t: number[] }} world WoW bone's skinning matrix (export space turned to the game's)
+	 */
+	const retarget_wow = (world, root_frame) => {
+		const M = new Array(n_ja);
+		for (const j of order) {
+			const b = source[j], parent = ja.bones[j].parent;
+			if (b < 0) {
+				M[j] = parent >= 0 ? M[parent] : pack(IDENTITY, [0, 0, 0]);
+				continue;
+			}
+
+			// in his scaled space x' = g x + off: posed = R (x' - off) + g t + off
+			const w = world(b);
+			const ro = mat_vec(w.R, off);
+			M[j] = pack(w.R, [g * w.t[0] + off[0] - ro[0], g * w.t[1] + off[1] - ro[1], g * w.t[2] + off[2] - ro[2]]);
+		}
+		return to_frames(M, root_frame);
+	};
+
+	const own = { T, B, base: (j) => { const b = ja.bones[j].base; return [b[0], b[1], b[2], B[j][0], b[4], b[5], b[6], B[j][1], b[8], b[9], b[10], B[j][2]]; }, retarget_ja, retarget_wow, ja_joints };
+	return { transform, rotate, ja_bone, retarget, own, issues, scale: g };
+};
+
+/** The frames of a .gla: frame(f) -> Float32Array(numBones * 12), each bone relative to its parent. */
+const read_gla_frames = (buf) => {
+	const num_frames = buf.readInt32LE(76), ofs_frames = buf.readInt32LE(80), num_bones = buf.readInt32LE(84), ofs_pool = buf.readInt32LE(88);
+	const frame = (f) => {
+		const out = new Float32Array(num_bones * 12);
+		for (let b = 0; b < num_bones; b++) {
+			const o = ofs_frames + (f * num_bones + b) * 3;
+			const idx = buf[o] | (buf[o + 1] << 8) | (buf[o + 2] << 16);
+			const p = ofs_pool + idx * 14;
+			const w = buf.readUInt16LE(p) / 16383 - 2, x = buf.readUInt16LE(p + 2) / 16383 - 2, y = buf.readUInt16LE(p + 4) / 16383 - 2, z = buf.readUInt16LE(p + 6) / 16383 - 2;
+			const t = [buf.readUInt16LE(p + 8) / 64 - 512, buf.readUInt16LE(p + 10) / 64 - 512, buf.readUInt16LE(p + 12) / 64 - 512];
+			out.set([
+				1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y), t[0],
+				2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x), t[1],
+				2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y), t[2]
+			], b * 12);
+		}
+		return out;
+	};
+	return { numFrames: num_frames, numBones: num_bones, frame };
 };
 
 // game bone -> the WoW bones (first one the character has) whose turning it copies; bones not listed follow their parent
@@ -520,7 +633,7 @@ const RETARGET_SOURCE = {
 // ---- which WoW animation plays a game animation (the version on WoW's own motions) -----------------------------------
 // WoW animation ids (AnimationData): 0 Stand, 1 Death, 4 Walk, 5 Run, 6 Dead, 8 StandWound, 9 CombatWound, 11/12 ShuffleLeft/Right,
 // 13 WalkBackwards, 17 Attack1H, 18 Attack2H, 19 Attack2HL, 21/22/23 Parry1H/2H/2HL, 26 Ready1H, 27 Ready2H, 30 Dodge,
-// 31 SpellPrecast, 32 SpellCast, 36 Block, 37 JumpStart, 38 Jump, 39 JumpEnd, 40 Fall, 41 SwimIdle, 42 Swim, 118 AttackOff (dual wield)
+// 31 SpellPrecast, 32 SpellCast, 36 Block, 37 JumpStart, 38 Jump, 39 JumpEnd, 40 Fall, 41 SwimIdle, 42 Swim, 87 AttackOff, 1322 CombatAbilityDualWield01
 // First rule that matches wins; each lists WoW animations in order of preference. Swings take turns over the attack list.
 const MOTION_RULES = [
 	[/DEATH/, [1]],
@@ -545,7 +658,8 @@ const MOTION_RULES = [
 	[/STAND|IDLE|CROUCH|SIT|KNEEL|MEDITATE|GUARD/, [0]],
 	[/.*/, [0]]
 ];
-const MOTION_SWINGS = [18, 19, 17, 118];
+// Attack2H, AttackOff (the off hand), Attack2HL, CombatAbilityDualWield01, Attack1H
+const MOTION_SWINGS = [18, 87, 19, 1322, 17];
 const MOTION_LOOPED = new Set([0, 4, 5, 11, 12, 13, 26, 27, 38, 40, 41, 42]);
 
 /**
@@ -585,4 +699,4 @@ const choose_motions = (cfg_text, have) => {
 	return out;
 };
 
-module.exports = { read_game_file, read_gla_skeleton, read_glm_tags, build_fit, rotation_between, choose_motions, MOTION_LOOPED };
+module.exports = { read_game_file, read_gla_skeleton, read_gla_frames, read_glm_tags, build_fit, rotation_between, choose_motions, MOTION_LOOPED };
