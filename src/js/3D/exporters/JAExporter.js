@@ -19,6 +19,7 @@ const fsp = require('fs').promises;
 const core = require('../../core');
 const log = require('../../log');
 const listfile = require('../../casc/listfile');
+const DBItemDisplays = require('../../db/caches/DBItemDisplays');
 const BLPFile = require('../../casc/blp');
 const PNGWriter = require('../../png-writer');
 const BoneMapper = require('../BoneMapper');
@@ -62,6 +63,56 @@ const silent_wav = () => {
 // the first level (model.uv2), so lower levels smeared the Titanargus scythe's energy into fog; and a weapon is a
 // small part of what is drawn
 const WEAPON_LODS = [1];
+// WoW's sheathe types: where an item is worn when not drawn. Back for two-handers (1), staves and polearms (2),
+// shields (4) and the large ones (5, 7); the hip for one-handers (3) and off-hand items (6).
+const SHEATHE_BACK = new Set([1, 2, 4, 5, 7]);
+let item_tables = null;	// display id -> item ids (read once)
+/**
+ * How WoW wears a weapon model: from the items that use it (Item.InventoryType and SheatheType, the most common
+ * among them). Name rules (_1h_ / _2h_, staff, polearm) only when no item uses it.
+ */
+const weapon_item_info = async (file_data_id, file_name) => {
+	const tally = new Map();
+	try {
+		await DBItemDisplays.initializeItemDisplays();
+		const displays = (DBItemDisplays.getItemDisplaysByFileDataID(file_data_id) ?? []).map(d => d.ID);
+		if (displays.length > 0) {
+			if (!item_tables) {
+				const app_display = new Map();
+				for (const [id, row] of await db2.ItemAppearance.getAllRows())
+					app_display.set(id, row.ItemDisplayInfoID);
+				item_tables = new Map();
+				for (const row of (await db2.ItemModifiedAppearance.getAllRows()).values()) {
+					const d = app_display.get(row.ItemAppearanceID);
+					if (!d)
+						continue;
+					if (!item_tables.has(d))
+						item_tables.set(d, []);
+					item_tables.get(d).push(row.ItemID);
+				}
+			}
+			for (const d of displays) {
+				for (const item_id of item_tables.get(d) ?? []) {
+					const item = await db2.Item.getRow(item_id);
+					if (!item || !item.SheatheType)
+						continue;
+					const key = item.SheatheType + ':' + (item.InventoryType === 17 ? 2 : 1);
+					tally.set(key, (tally.get(key) ?? 0) + 1);
+				}
+			}
+		}
+	} catch (e) {
+		// the name decides
+	}
+	if (tally.size > 0) {
+		const [key, count] = [...tally].sort((a, b) => b[1] - a[1])[0];
+		const [sheathe, hands] = key.split(':').map(Number);
+		return { sheathe, hands, source: count + ' item(s)' };
+	}
+	const name = String(file_name ?? '').toLowerCase();
+	const two = /_2h_|staff|polearm/.test(name);
+	return { sheathe: /staff|polearm/.test(name) ? 2 : two ? 1 : 3, hands: two ? 2 : 1, source: 'file name' };
+};
 const grip_vec = (v) => WEAPON_GRIP.map(r => r[0] * v[0] + r[1] * v[1] + r[2] * v[2]);
 // a tag's x and y axes given the weapon's own axes there: the frame turned back by the grip
 const grip_tag_axes = (x, y) => {
@@ -2201,6 +2252,7 @@ class JAExporter {
 		const skel = this.skel;
 
 		this.root = root;
+		this.fileName = opts.fileName ?? null;
 		this.name = slug(opts.name ?? path.basename(opts.fileName ?? 'model', '.m2'), 22);
 		this.kind = opts.kind && opts.kind !== 'auto' ? opts.kind : JAExporter.detect_kind(opts.fileName, m2);
 		this.scale = opts.scale ?? 30;
@@ -2613,6 +2665,9 @@ class JAExporter {
 
 		if (this.kind === 'weapon') {
 			const s = this.saber;
+			// how WoW wears it, so the game can holster it in WoW's place (read by NicJK; the stock game warns and skips these)
+			const worn = await weapon_item_info(this.fileDataID, this.fileName);
+			result.worn = worn;
 			const sab = [
 				s.name,
 				'{',
@@ -2639,6 +2694,9 @@ class JAExporter {
 				...[1, 2, 3].map(n => '\tblockSound' + n + '\t"sound/weapons/sword/fall' + n + '.mp3"'),
 				...[1, 2, 3].map(n => '\tbounceSound' + n + '\t"sound/weapons/sword/fall' + (n + 3) + '.mp3"'),
 				'\tthrowable\t0',
+				'\tholsterPlace\t' + (SHEATHE_BACK.has(worn.sheathe) ? 'HOLSTER_BACK' : 'HOLSTER_HIPS'),
+				'\twowHands\t' + worn.hands,
+				'\twowSheathe\t' + worn.sheathe,
 				...(s.staff ? ['\tsaberStyle\tstaff', '\tsingleBladeStyle\tmedium', '\ttwoHanded\t1'] : ['\tsaberStyle\tmedium'])
 			];
 
