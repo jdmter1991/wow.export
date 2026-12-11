@@ -7,6 +7,8 @@
 // Written from the published file layouts. All input is expected in game space already
 // (x forward, y left, z up, game units).
 
+const { build_lods } = require('./JAMeshLOD');
+
 const MAX_QPATH = 64;
 const MD3_XYZ_SCALE = 1 / 64;
 const MAX_SURFACE_VERTS = 999; // the renderer batches at most 1000 vertices per surface
@@ -328,13 +330,16 @@ const encode_weights = (refs, weights) => {
  * @param {object[]} model.surfaces { name, shader, flags?, positions, normals, uvs, indices,
  *   boneIndices? (4 skeleton bone indices per vertex), boneWeights? (4 per vertex), bone? (single bone for rigid surfaces) }
  *   Each surface must already respect the vertex and bone reference limits (split_mesh).
- * @param {number} [model.numLODs] how many times the geometry is repeated as detail levels (default 1)
+ * @param {number[]} [model.lodRatios] share of the triangles at each detail level (default 1, 0.5, 0.25: the game
+ *   draws the lower ones from afar); [1] writes the mesh once
+ * @param {object[][]} [model.lods] the surfaces of every detail level, made by the caller (same surfaces, same order)
  * @returns {Buffer}
  */
 const write_glm = (model) => {
 	const w = new ByteWriter();
 	const surfaces = model.surfaces;
-	const num_lods = model.numLODs ?? 1;
+	const lods = model.lods ?? build_lods(surfaces, model.lodRatios);
+	const num_lods = lods.length;
 
 	if (surfaces.length === 0)
 		throw new Error('A Ghoul2 mesh needs at least one surface');
@@ -384,7 +389,7 @@ const write_glm = (model) => {
 			w.i32(0);
 
 		for (let i = 0; i < surfaces.length; i++) {
-			const s = surfaces[i];
+			const s = lods[l][i];
 			const start = w.pos;
 			const num_verts = s.positions.length / 3;
 			const num_tris = s.indices.length / 3;
