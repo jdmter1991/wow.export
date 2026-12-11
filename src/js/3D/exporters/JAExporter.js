@@ -39,6 +39,35 @@ const AXES_DEFAULT = [1, 0, 0, 0, 0, -1, 0, 1, 0]; // WoW x forward, y left, z u
 // a weapon's length (WoW +x) becomes the hilt's +z; WoW's up becomes the hilt's +x, which is
 // the side that faces up when the weapon is held out (checked in game against the model viewer)
 const AXES_WEAPON = [0, 1, 0, 0, 0, 1, 1, 0, 0];
+// How WoW holds a weapon, as seen from the game's own hand tag: a weapon model is turned by this (rows; hilt axes
+// above -> the stock humanoid's *r_hand frame) so a stock character holds it as WoW does. It is the WoW grip of a
+// human (from the first frame of Stand) against the game's *r_hand, averaged over the saber stances, running and
+// swings (they differ by up to 10 degrees, as the game turns its hand tag bone in each move). Models made here
+// turn their own hand and holster tags back by it, so they keep WoW's grip exactly.
+const WEAPON_GRIP = [
+	[-0.20472, -0.968, 0.14515],
+	[0.95912, -0.16878, 0.22716],
+	[-0.19539, 0.18572, 0.96298]
+];
+// a sword has no hum: its loop is a tenth of a second of silence (an empty name makes the game complain)
+const SILENT_SOUND = 'sound/weapons/wow/silence.wav';
+const silent_wav = () => {
+	const n = 2205, b = Buffer.alloc(44 + n * 2);
+	b.write('RIFF', 0); b.writeUInt32LE(36 + n * 2, 4); b.write('WAVEfmt ', 8);
+	b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22); b.writeUInt32LE(22050, 24);
+	b.writeUInt32LE(44100, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(n * 2, 40);
+	return b;
+};
+// a held weapon keeps its whole mesh at every detail level: thin blades and spikes break when reduced (the
+// Titanargus scythe's blade folded out at the lower levels), and a weapon is a small part of what is drawn
+const WEAPON_LODS = [1, 1, 1];
+const grip_vec = (v) => WEAPON_GRIP.map(r => r[0] * v[0] + r[1] * v[1] + r[2] * v[2]);
+// a tag's x and y axes given the weapon's own axes there: the frame turned back by the grip
+const grip_tag_axes = (x, y) => {
+	const z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+	const col = (j) => [0, 1, 2].map(r => WEAPON_GRIP[j][0] * x[r] + WEAPON_GRIP[j][1] * y[r] + WEAPON_GRIP[j][2] * z[r]);
+	return [col(0), col(1)];
+};
 
 // WoW animation id -> the game's animation names that play it
 const ANIMATION_MAP = {
@@ -161,11 +190,13 @@ class JAExporter {
 		this.geosetMask = opts.geosetMask ?? null;
 		// texture type -> PNG data URI, for textures composed by the app (character skins)
 		this.dataTextures = opts.dataTextures ?? new Map();
+		// sections only the helmet hides (exported for a skin without the helmet)
+		this.helmetHidden = opts.helmetHidden ?? null;
 		// equipment on a character: { name, m2, renderer, textures, attachmentId, collection, boneIndices }
 		this.equipment = opts.equipment ?? [];
 		// the item skin's particle colours ([set][start|mid|end] = [r, g, b]): an artifact's red pommel fire
 		this.particleColors = opts.particleColors ?? null;
-		this.src = { m2, variantTextures: this.variantTextures, dataTextures: this.dataTextures, geosetMask: this.geosetMask, prefix: '' };
+		this.src = { m2, variantTextures: this.variantTextures, dataTextures: this.dataTextures, geosetMask: this.geosetMask, helmetHidden: this.helmetHidden, prefix: '' };
 		this.issues = [];
 		this.files = [];
 	}
@@ -1108,7 +1139,8 @@ class JAExporter {
 		const meshes = [];
 		const used_names = new Set();
 		for (let mI = 0; mI < skin.subMeshes.length; mI++) {
-			if (src.geosetMask && !src.geosetMask[mI]?.checked)
+			const helmet_off = !!src.helmetHidden?.has(mI);
+			if (src.geosetMask && !src.geosetMask[mI]?.checked && !helmet_off)
 				continue;
 
 			if (src.visible && !src.visible(mI))
@@ -1183,7 +1215,7 @@ class JAExporter {
 				base = base.slice(0, 36) + '_' + mI;
 
 			used_names.add(base);
-			meshes.push({ name: base, shader, mesh, section: mI });
+			meshes.push({ name: base, shader, mesh, section: mI, helmetOff: helmet_off || undefined });
 		}
 
 		return meshes;
@@ -1754,7 +1786,7 @@ class JAExporter {
 			}
 
 			const parts = JA.split_mesh(out);
-			parts.forEach((p, i) => surfaces.push({ ...p, name: (parts.length > 1 ? m.name.slice(0, 56) + '_' + i : m.name), shader: m.shader }));
+			parts.forEach((p, i) => surfaces.push({ ...p, name: (parts.length > 1 ? m.name.slice(0, 56) + '_' + i : m.name), shader: m.shader, helmet: m.helmet, helmetOff: m.helmetOff }));
 		}
 
 		const rigid_tag = (name, at, x_axis, y_axis, jb) => ({ ...JA.bolt_triangle(at, x_axis, y_axis), name, boneIndices: new Uint16Array([jb, 0, 0, 0, jb, 0, 0, 0, jb, 0, 0, 0]), boneWeights: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]) });
@@ -1781,7 +1813,7 @@ class JAExporter {
 			};
 			const rest = (v, w) => unapply(H, apply(W, v, w), w);
 			const p = rest(mul_axes(this.axes, att.position[0], att.position[2], -att.position[1]).map(v => v * this.scale), 1);
-			const saber_x = to_ja(rest(mul_axes(this.axes, 0, 1, 0), 0)), saber_y = to_ja(rest(mul_axes(this.axes, 0, 0, 1), 0));
+			const [saber_x, saber_y] = grip_tag_axes(to_ja(rest(mul_axes(this.axes, 0, 1, 0), 0)), to_ja(rest(mul_axes(this.axes, 0, 0, 1), 0)));
 			hand_tags.set(tag, rigid_tag(tag, own.T(to_ja(p)), saber_x, saber_y, fit.ja_bone(hand)));
 		}
 
@@ -1810,7 +1842,7 @@ class JAExporter {
 			};
 			const rest = (v, w) => unapply(H, apply(W, v, w), w);
 			const p = rest(mul_axes(this.axes, att.position[0], att.position[2], -att.position[1]).map(v => v * this.scale), 1);
-			const saber_x = to_ja(rest(mul_axes(this.axes, 0, 1, 0), 0)), saber_y = to_ja(rest(mul_axes(this.axes, 0, 0, 1), 0));
+			const [saber_x, saber_y] = grip_tag_axes(to_ja(rest(mul_axes(this.axes, 0, 1, 0), 0)), to_ja(rest(mul_axes(this.axes, 0, 0, 1), 0)));
 			surfaces.push(rigid_tag(tag, own.T(to_ja(p)), saber_x, saber_y, jb));
 			result.holsters = [...(result.holsters ?? []), { tag, sheathe, attachment: id, gameBone: ja.bones[jb]?.name }];
 		}
@@ -1945,9 +1977,20 @@ class JAExporter {
 			// fire: read by the NicJK renderer; lower detail levels use the first set)
 			if (this.needs_uv2)
 				await this.write_file(model_dir + '/model.uv2', this.uv2_file(surfaces));
-			await this.write_file(model_dir + '/model_default.skin', surfaces.filter(s => !(s.flags & JA.G2SURFACEFLAG_ISBOLT)).map(s => s.name + ',' + s.shader).join('\n') + '\n');
-			if (native_parts.length > 0)
+			// the default skin wears the helmet; "nohelmet" (when he wears one) shows what it hides instead
+			const skin_text = (helmet) => surfaces.filter(s => !(s.flags & JA.G2SURFACEFLAG_ISBOLT))
+				.map(s => s.name + ',' + ((helmet ? s.helmetOff : s.helmet) ? '*off' : s.shader)).join('\n') + '\n';
+			await this.write_file(model_dir + '/model_default.skin', skin_text(true));
+			const has_helmet = surfaces.some(s => s.helmet);
+			if (has_helmet)
+				await this.write_file(model_dir + '/model_nohelmet.skin', skin_text(false));
+			if (native_parts.length > 0) {
 				await this.write_file(model_dir + '/model.m2fx', m2fx_text(native_parts));
+				// the helmet's own effects stay with the helmet (NicJK reads model_<skin>.m2fx for a skin)
+				const bare = native_parts.filter(p => !/^head/i.test(p.game?.piece ?? ''));
+				if (has_helmet && bare.length !== native_parts.length)
+					await this.write_file(model_dir + '/model_nohelmet.m2fx', m2fx_text(bare));
+			}
 			await this.write_file('ext_data/npcs/wow_' + name + '.npc', npc_for(name));
 			return { model: model_path, skeleton: gla_name + '.gla', frames: num_frames, npc: 'wow_' + name };
 		};
@@ -2032,7 +2075,7 @@ class JAExporter {
 				by_id.set(a.id, i);
 		});
 
-		const entries = Rig.choose_motions(cfg_buf.toString('latin1'), new Set(by_id.keys()), this.dual_wield);
+		const entries = Rig.choose_motions(cfg_buf.toString('latin1'), new Set(by_id.keys()));
 
 		// one run of frames per WoW animation used; frame 0 is the bind pose
 		const seqs = new Map();
@@ -2121,9 +2164,20 @@ class JAExporter {
 				continue;
 
 			const game_ms = e.frames * 1000 / Math.abs(e.fps);
-			// a standing idle keeps WoW's own pace; everything else fits the game's length
-			const fps = e.wow === 0 && e.loop !== -1 ? 1000 / FRAME_MS : seq.count * 1000 / Math.max(1, game_ms);
-			lines.push(e.name.padEnd(28) + '\t' + seq.start + '\t' + seq.count + '\t' + (e.loop === -1 ? -1 : 0) + '\t' + (Math.sign(e.fps) * fps).toFixed(2));
+			// a standing idle keeps WoW's own pace, and so does a pose the game only holds (a saber stance: one or two
+			// frames it sets again and again) played by a WoW loop (Ready): squeezed into the game's tenth of a second
+			// and restarted, it jerks. Everything else fits the game's length.
+			// a corpse's pose (BOTH_DEADx, and the flops of one lying there) is the end of the fall: its last frame
+			if (/^BOTH_(DEAD|DEADFLOP|DEATH_LYING)/.test(e.name) && (e.wow === 1 || e.wow === 6)) {
+				lines.push(e.name.padEnd(28) + '\t' + (seq.start + seq.count - 1) + '\t1\t-1\t20.00');
+				used[e.wow] = (used[e.wow] ?? 0) + 1;
+				continue;
+			}
+			// (a death plays at WoW's own pace - NicJK shows deaths on a model's own skeleton at their own speed)
+			const held = e.frames <= 2 && Rig.MOTION_LOOPED.has(e.wow);
+			const own_pace = (e.wow === 0 && e.loop !== -1) || held || e.wow === 1;
+			const fps = own_pace ? 1000 / FRAME_MS : seq.count * 1000 / Math.max(1, game_ms);
+			lines.push(e.name.padEnd(28) + '\t' + seq.start + '\t' + seq.count + '\t' + (e.loop === -1 && !held ? -1 : 0) + '\t' + (Math.sign(e.fps) * fps).toFixed(2));
 			used[e.wow] = (used[e.wow] ?? 0) + 1;
 		}
 
@@ -2235,6 +2289,8 @@ class JAExporter {
 						n = n.slice(0, 36) + '_' + meshes.length;
 
 					m.name = n;
+					if (/^head/i.test(eq.name))
+						m.helmet = true;
 					meshes.push(m);
 				}
 
@@ -2335,6 +2391,17 @@ class JAExporter {
 			if (blade2)
 				surfaces.push({ ...JA.bolt_triangle([0, 0, -blade2.start], [0, 0, 1], [0, -1, 0]), name: '*blade2', bone: 0 });
 
+			// held as WoW holds it (see WEAPON_GRIP); a skeletal weapon is turned by its root bone
+			if (!this.weapon_skeletal) {
+				for (const s of surfaces) {
+					for (const key of ['positions', 'normals']) {
+						const a = s[key];
+						for (let i = 0; i + 2 < a.length; i += 3)
+							a.set(grip_vec([a[i], a[i + 1], a[i + 2]]), i);
+					}
+				}
+			}
+
 			const model_path = this.model_dir + '/saber_w.glm';
 			if (this.weapon_skeletal) {
 				// its own skeleton with one loop: the first animation, long enough for the model's global loops
@@ -2352,7 +2419,8 @@ class JAExporter {
 				this.seq_wrap = seq_ms;
 				for (let f = 0; f < num_frames; f++) {
 					const at = f * bones.length * 12;
-					frames.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, this.weapon_shift], at);
+					const G = WEAPON_GRIP, t = grip_vec([0, 0, this.weapon_shift]);
+					frames.set([G[0][0], G[0][1], G[0][2], t[0], G[1][0], G[1][1], G[1][2], t[1], G[2][0], G[2][1], G[2][2], t[2]], at);
 					for (let b = 0; b < skel.bones.length; b++)
 						this.bone_local(b, anim, f * FRAME_MS, frames, at + (b + 1) * 12);
 				}
@@ -2363,14 +2431,14 @@ class JAExporter {
 				const gla_name = this.model_dir + '/saber_w';
 				const gla = JA.write_gla({ name: gla_name, bones, frames, numFrames: num_frames });
 				await this.write_file(gla_name + '.gla', gla.data);
-				await this.write_file(model_path, JA.write_glm({ name: model_path, animName: gla_name, numBones: bones.length, surfaces: (this.glm_surfaces = surfaces) }));
+				await this.write_file(model_path, JA.write_glm({ name: model_path, animName: gla_name, numBones: bones.length, surfaces: (this.glm_surfaces = surfaces), lodRatios: WEAPON_LODS }));
 				result.weaponAnimation = { frames: num_frames, fps: Math.round(1000 / FRAME_MS), seconds: num_frames * FRAME_MS / 1000 };
 				this.weapon_anim = result.weaponAnimation;
 				this.issue('the weapon keeps its skeleton and a ' + (num_frames * FRAME_MS / 1000).toFixed(1) + ' s loop of its first animation; the NicJK emitter module plays it, the original game shows its first frame');
 				if (gla.clipped > 0)
 					this.issue(gla.clipped + ' bone translations were outside the 512 unit range of the skeleton format and were clipped');
 			} else {
-				await this.write_file(model_path, JA.write_glm({ name: model_path, animName: '*default', numBones: 1, surfaces: (this.glm_surfaces = surfaces) }));
+				await this.write_file(model_path, JA.write_glm({ name: model_path, animName: '*default', numBones: 1, surfaces: (this.glm_surfaces = surfaces), lodRatios: WEAPON_LODS }));
 			}
 
 			const sab_name = 'wow_' + this.name;
@@ -2559,7 +2627,18 @@ class JAExporter {
 				'\tnoWallMarks\t1',
 				'\tnoClashFlare\t1',
 				'\ttrailStyle\t2',
-				...(s.staff ? ['\tsaberStyle\tstaff', '\tsingleBladeStyle\tmedium', '\ttwoHanded\t1', '\tthrowable\t0'] : ['\tsaberStyle\tmedium'])
+				// a sword, not a lightsaber: no hum or ignition, not thrown, and the sounds of the game's own sword (the
+				// Sith sword plays sword/swing1-4, stab1-4 and fall1-6; a saber file holds three of each, the spin the fourth)
+				'\tsoundOn\t\t"sound/weapons/sword/draw1.mp3"',
+				'\tspinSound\t"sound/weapons/sword/swing4.mp3"',
+				'\tsoundLoop\t"' + SILENT_SOUND + '"',
+				'\tsoundOff\t"sound/weapons/sword/catch.mp3"',
+				...[1, 2, 3].map(n => '\tswingSound' + n + '\t"sound/weapons/sword/swing' + n + '.mp3"'),
+				...[1, 2, 3].map(n => '\thitSound' + n + '\t"sound/weapons/sword/stab' + n + '.mp3"'),
+				...[1, 2, 3].map(n => '\tblockSound' + n + '\t"sound/weapons/sword/fall' + n + '.mp3"'),
+				...[1, 2, 3].map(n => '\tbounceSound' + n + '\t"sound/weapons/sword/fall' + (n + 3) + '.mp3"'),
+				'\tthrowable\t0',
+				...(s.staff ? ['\tsaberStyle\tstaff', '\tsingleBladeStyle\tmedium', '\ttwoHanded\t1'] : ['\tsaberStyle\tmedium'])
 			];
 
 			if (effects.bladeEffect)
@@ -2567,6 +2646,7 @@ class JAExporter {
 
 			sab.push('}', '');
 			await this.write_file('ext_data/sabers/' + s.name + '.sab', sab.join('\n'));
+			await this.write_file(SILENT_SOUND, silent_wav());
 		}
 
 		// the second UV set of every surface, for layers WoW draws with it (read by the NicJK renderer)

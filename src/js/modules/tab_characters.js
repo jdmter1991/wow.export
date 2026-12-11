@@ -318,7 +318,7 @@ async function check_cond_model_swap(core) {
  * Updates all geoset visibility based on customization choices and equipped items.
  * Order: 1) Reset to model defaults, 2) Apply customization, 3) Apply equipment
  */
-function update_geosets(core) {
+function update_geosets(core, skip_helmet_hide = false) {
 	if (!active_renderer)
 		return;
 
@@ -365,7 +365,7 @@ function update_geosets(core) {
 
 		// apply helmet hide geosets (hair, ears, etc.)
 		const head_item = equipped_items[1];
-		if (head_item) {
+		if (head_item && !skip_helmet_hide) {
 			const char_info = get_current_race_gender(core);
 			if (char_info) {
 				const head_modifier = item_skins?.[1];
@@ -2073,8 +2073,20 @@ const export_char_model = async (core) => {
 				}
 			}
 
+			// the sections a helmet hides (hair, ears...): exported too, for a second skin without the helmet
+			const helmet_hidden = new Set();
+			if (core.view.chrEquippedItems?.[1] && core.view.chrCustGeosets?.length) {
+				const shown = core.view.chrCustGeosets.map(g => g.checked);
+				update_geosets(core, true);
+				core.view.chrCustGeosets.forEach((g, i) => {
+					if (g.checked && !shown[i])
+						helmet_hidden.add(i);
+				});
+				update_geosets(core);
+			}
+
 			const ja_root = ExportHelper.getExportPath(ExportHelper.replaceExtension(file_name, '')) + '_ja';
-			const ja = new JAExporter(new M2Loader(data), { fileDataID: file_data_id, geosetMask: core.view.chrCustGeosets, dataTextures: data_textures, equipment });
+			const ja = new JAExporter(new M2Loader(data), { fileDataID: file_data_id, geosetMask: core.view.chrCustGeosets, helmetHidden: helmet_hidden, dataTextures: data_textures, equipment });
 			// jaCharacterRig 'humanoid': on the game's own player skeleton (read from jaGameBase), weapons as sabers
 			const ja_result = await ja.export(ja_root, {
 				fileName: file_name, kind: 'skeletal', scale: core.view.config.jaExportScale, name: core.view.config.jaCharacterName || undefined,

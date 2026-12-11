@@ -700,34 +700,40 @@ const MOTION_SETS = {
 	dual: { ready: [26, 27, 0], parry: [21, 22, 36, 26], swing: [17, 87, 85, 88, 1322, 1102, 18] }
 };
 const MOTION_LOOPED = new Set([0, 4, 5, 11, 12, 13, 26, 27, 38, 40, 41, 42]);
+// The game's moves of a saber in each hand (style 6: its dual stance, swings, parries...) play the dual set;
+// every other weapon move (one saber, staff) the two-handed one - one weapon is held as WoW holds a two-hander.
+const DUAL_MOVE = /SABERDUAL|DUAL_|_DUAL|^(BOTH|TORSO)_[A-Z]6_/;
 
 /**
  * Pick the WoW animation for every game animation of the game's animation.cfg.
  * @param {string} cfg_text the game's models/players/_humanoid/animation.cfg
  * @param {Set<number>} have WoW animation ids the character has
- * @param {boolean} [dual=false] he holds a weapon in each hand
  * @returns {{ name, frames, loop, fps, wow }[]} game entries with their length, and the WoW id (-1: none)
  */
-const choose_motions = (cfg_text, have, dual = false) => {
-	const set = MOTION_SETS[dual ? 'dual' : 'two_hand'];
-	const MOTION_SWINGS = set.swing.filter(id => have.has(id));
+const choose_motions = (cfg_text, have) => {
+	const swings = {}, turn = {};
+	for (const k of Object.keys(MOTION_SETS)) {
+		swings[k] = MOTION_SETS[k].swing.filter(id => have.has(id));
+		turn[k] = 0;
+	}
 	const out = [];
-	let swing = 0;
 	for (const line of cfg_text.split(/\r?\n/)) {
 		const m = line.match(/^\s*([A-Z][A-Z0-9_]+)\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)\s+(-?[\d.]+)/);
 		if (!m)
 			continue;
 
 		const [, name, , frames, loop, fps] = m;
+		const kind = DUAL_MOVE.test(name) ? 'dual' : 'two_hand';
+		const set = MOTION_SETS[kind], MOTION_SWINGS = swings[kind];
 		let wow = -1;
 		for (const [re, list] of MOTION_RULES) {
 			if (!re.test(name))
 				continue;
 
-			const ids = list[0] === 'swing' ? MOTION_SWINGS.map((_, k) => MOTION_SWINGS[(swing + k) % MOTION_SWINGS.length]) : (set[list[0]] ?? list);
+			const ids = list[0] === 'swing' ? MOTION_SWINGS.map((_, k) => MOTION_SWINGS[(turn[kind] + k) % MOTION_SWINGS.length]) : (set[list[0]] ?? list);
 			wow = ids.find(id => have.has(id)) ?? -1;
 			if (list[0] === 'swing')
-				swing++;
+				turn[kind]++;
 			if (wow >= 0)
 				break;
 		}
