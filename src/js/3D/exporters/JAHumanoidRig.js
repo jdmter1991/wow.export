@@ -381,6 +381,35 @@ const build_fit = (wow_bones, ja) => {
 	for (let i = 0; i < wow_bones.length; i++)
 		resolve(i);
 
+	// The cloth that hangs from the belt (a tabard's or robe's lower part: WoW's loin chains, keyframed to sway in
+	// every animation) on the game's two coat-tail bones: the back chain on "ltail", the front one on "rtail". Each
+	// chain's first bone stays with the pelvis (the cloth stays on the belt); from its second bone down the cloth
+	// rides the tail, which on his WoW motions moves exactly as that second bone does.
+	const loin_tails = [];
+	{
+		const pelvis_bone = by_name.get('EXP_C1_Pelvis1') ?? root;
+		const named = new Set(Object.keys(WEIGHT_MAP).map(n => by_name.get(n)).filter(i => i !== undefined));
+		const below = (i) => { const out = []; const walk = (k) => { out.push(k); children[k].forEach(walk); }; walk(i); return out; };
+		if (pelvis_bone !== undefined) {
+			for (const top of children[pelvis_bone]) {
+				// a chain of unmapped bones hanging down from the pelvis, at the middle of the body
+				if (named.has(top) || children[top].length !== 1)
+					continue;
+				const second = children[top][0];
+				const pj = wow_bones[pelvis_bone].joint, tj = wow_bones[top].joint, sj = wow_bones[second].joint;
+				if (sj[2] >= tj[2] || Math.abs(tj[0] - pj[0]) > 0.5 * Math.abs(tj[1] - pj[1]) + 1e-3)
+					continue;
+				const tail = (tj[1] > pj[1]) ? 'ltail' : 'rtail'; // (game axes: +y is back)
+				if (!ja_index.has(tail) || loin_tails.some(l => l.tail === tail))
+					continue;
+				const jt = ja_index.get(tail);
+				for (const k of below(second))
+					target[k] = jt;
+				loin_tails.push({ tail, top, second, jt });
+			}
+		}
+	}
+
 	const pelvis = ja_index.get('pelvis');
 
 	const transform = (bone, v) => {
@@ -416,6 +445,8 @@ const build_fit = (wow_bones, ja) => {
 		}
 		return -1;
 	});
+	for (const l of loin_tails)
+		source[l.jt] = l.second;
 
 	const ja_children = ja.bones.map(() => []);
 	ja.bones.forEach((b, i) => {
@@ -591,7 +622,7 @@ const build_fit = (wow_bones, ja) => {
 
 	const own = { T, B, base: (j) => { const b = ja.bones[j].base; return [b[0], b[1], b[2], B[j][0], b[4], b[5], b[6], B[j][1], b[8], b[9], b[10], B[j][2]]; }, retarget_ja, retarget_wow, ja_joints };
 	// (source[j]: the WoW bone whose turns drive game bone j on his WoW motions)
-	return { transform, rotate, ja_bone, retarget, own, issues, scale: g, source };
+	return { transform, rotate, ja_bone, retarget, own, issues, scale: g, source, loinTails: loin_tails.map(l => ({ tail: l.tail, wow: wow_bones[l.second].name })) };
 };
 
 /** The frames of a .gla: frame(f) -> Float32Array(numBones * 12), each bone relative to its parent. */

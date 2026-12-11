@@ -1964,10 +1964,6 @@ class JAExporter {
 		}
 
 		const ja_frames = new Float32Array(stock.numFrames * n_ja * 12);
-		// (the dual saber stance's frame: where the hands hold the swords like WoW's Ready2H)
-		const stance_match = cfg_buf.toString('latin1').match(/^\s*BOTH_SABERDUAL_STANCE\s+(\d+)/m);
-		const stance_frame = stance_match ? Number(stance_match[1]) : -1;
-		let stance_world = null;
 		const world = new Array(n_ja);
 		for (let f = 0; f < stock.numFrames; f++) {
 			const rel = stock.frame(f);
@@ -1999,37 +1995,14 @@ class JAExporter {
 				};
 			}, root_frame);
 			ja_frames.set(fr, f * n_ja * 12);
-			if (f === stance_frame)
-				stance_world = fr.world;
 		}
 
 		const events_buf = await Rig.read_game_file(base, 'models/players/_humanoid/animevents.cfg');
 		const short = this.name.slice(0, 18);
-		// On the game's animations the swords are held so that in the dual saber stance they stand where WoW's ready
-		// stance holds them: Ready1H for a weapon in each hand, Ready2H for one held in both (the game turns its hands
-		// differently from WoW; WoW's own grip would point the blades sideways)
-		const ja_surfaces = surfaces.slice();
-		const ready = (await this.skin_world_at(this.dual_wield ? 26 : 27)) ?? (await this.skin_world_at(this.dual_wield ? 27 : 26)) ?? stand;
-		if (stance_world && ready) {
-			const apply = (m, v, w = 1) => [0, 1, 2].map(r => m[r * 4] * v[0] + m[r * 4 + 1] * v[1] + m[r * 4 + 2] * v[2] + w * m[r * 4 + 3]);
-			const unapply = (m, v, w = 1) => {
-				const d = [v[0] - w * m[3], v[1] - w * m[7], v[2] - w * m[11]];
-				return [0, 1, 2].map(c => m[c] * d[0] + m[4 + c] * d[1] + m[8 + c] * d[2]);
-			};
-			for (const [tag, id, hand_name] of [['*r_hand', 1, 'HandR'], ['*l_hand', 2, 'HandL']]) {
-				const att = this.skel.getAttachmentById?.(id) ?? this.m2.getAttachmentById?.(id);
-				const hand = wow_bones.findIndex(b => b.name === hand_name);
-				const k = ja_surfaces.findIndex(s => s.name === tag);
-				if (!att || att.bone >= wow_bones.length || hand < 0 || k < 0)
-					continue;
-
-				const Wr = ready[att.bone], Mh = stance_world[fit.ja_bone(hand)];
-				const p = unapply(Mh, own.T(to_ja(apply(Wr, mul_axes(this.axes, att.position[0], att.position[2], -att.position[1]).map(v => v * this.scale)))));
-				const axis = (v) => unapply(Mh, to_ja(apply(Wr, mul_axes(this.axes, ...v), 0)), 0);
-				const saber_x = axis([0, 1, 0]), saber_y = axis([0, 0, 1]);
-				ja_surfaces[k] = rigid_tag(tag, p, saber_x, saber_y, fit.ja_bone(hand));
-			}
-		}
+		// On the game's animations the weapons are held exactly as WoW holds them: the same grip on the hand as the
+		// WoW-motion version (the game moves the hands its own way; a grip re-aimed for one stance put the weapon where
+		// WoW's hand is in that stance, away from the game's hand in every other pose)
+		const ja_surfaces = surfaces;
 
 		const ja_version = await write_version(this.name, 'models/players/_humanoid_wowja_' + short, ja_frames, stock.numFrames, cfg_buf.toString('latin1'), events_buf ? events_buf.toString('latin1') : null, ja_surfaces);
 
@@ -2043,6 +2016,7 @@ class JAExporter {
 		result.tags = tags.length;
 		result.npc = ja_version.npc;
 		result.fitScale = fit.scale;
+		result.loinTails = fit.loinTails;
 	}
 
 	/**
