@@ -400,6 +400,31 @@ class JAExporter {
 	 * @returns {{ maps: string[], fps: number }|null}
 	 */
 	/**
+	 * A .uv2 file (NicJK): "GUV2", version 1, the surface count, then per surface its vertex count and two floats a
+	 * vertex, the second UV set (the first where a surface has none). The renderer takes it for the detail level whose
+	 * surfaces have these vertex counts: the full one.
+	 * @param {object[]} surfaces the GLM's surfaces, in order
+	 * @returns {Buffer}
+	 */
+	uv2_file(surfaces) {
+		const total = surfaces.reduce((n, s) => n + s.positions.length / 3, 0);
+		const buf = Buffer.alloc(12 + surfaces.length * 4 + total * 8);
+		buf.write('GUV2', 0, 'latin1');
+		buf.writeInt32LE(1, 4);
+		buf.writeInt32LE(surfaces.length, 8);
+		let at = 12;
+		for (const s of surfaces) {
+			const count = s.positions.length / 3;
+			const uv = s.uvs2 ?? s.uvs;
+			buf.writeInt32LE(count, at); at += 4;
+			for (let i = 0; i < count * 2; i++, at += 4)
+				buf.writeFloatLE(uv?.[i] ?? 0, at);
+		}
+
+		return buf;
+	}
+
+	/**
 	 * The second UV set of a mesh section as a function of the first: uv2 = m * uv1 + t (least squares).
 	 * A game model has one UV set, so a layer drawn with the second set is placed by this.
 	 * Returns { m: [a, b, c, d], t: [x, y], error } (error: the largest miss, in UV units) or null.
@@ -1696,7 +1721,7 @@ class JAExporter {
 			const src = m.mesh;
 			const n = src.positions.length / 3;
 			const out = {
-				positions: new Float32Array(n * 3), normals: new Float32Array(n * 3), uvs: src.uvs, indices: src.indices,
+				positions: new Float32Array(n * 3), normals: new Float32Array(n * 3), uvs: src.uvs, uvs2: src.uvs2, indices: src.indices,
 				boneIndices: new Uint16Array(n * 4), boneWeights: new Float32Array(n * 4)
 			};
 
@@ -1916,6 +1941,10 @@ class JAExporter {
 			const model_dir = 'models/players/wow_' + name;
 			const model_path = model_dir + '/model.glm';
 			await this.write_file(model_path, JA.write_glm({ name: model_path, animName: gla_name, numBones: ja.bones.length, surfaces }));
+			// the second UV set of the full-detail surfaces, for the layers WoW draws with it (the shoulder emblems'
+			// fire: read by the NicJK renderer; lower detail levels use the first set)
+			if (this.needs_uv2)
+				await this.write_file(model_dir + '/model.uv2', this.uv2_file(surfaces));
 			await this.write_file(model_dir + '/model_default.skin', surfaces.filter(s => !(s.flags & JA.G2SURFACEFLAG_ISBOLT)).map(s => s.name + ',' + s.shader).join('\n') + '\n');
 			if (native_parts.length > 0)
 				await this.write_file(model_dir + '/model.m2fx', m2fx_text(native_parts));
@@ -2566,22 +2595,8 @@ class JAExporter {
 
 		// the second UV set of every surface, for layers WoW draws with it (read by the NicJK renderer)
 		if (this.needs_uv2 && this.glm_surfaces && /\.glm$/.test(result.model ?? '')) {
-			const total = this.glm_surfaces.reduce((n, s) => n + s.positions.length / 3, 0);
-			const buf = Buffer.alloc(12 + this.glm_surfaces.length * 4 + total * 8);
-			buf.write('GUV2', 0, 'latin1');
-			buf.writeInt32LE(1, 4);
-			buf.writeInt32LE(this.glm_surfaces.length, 8);
-			let at = 12;
-			for (const s of this.glm_surfaces) {
-				const count = s.positions.length / 3;
-				const uv = s.uvs2 ?? s.uvs;
-				buf.writeInt32LE(count, at); at += 4;
-				for (let i = 0; i < count * 2; i++, at += 4)
-					buf.writeFloatLE(uv?.[i] ?? 0, at);
-			}
-
 			const uv2_path = result.model.replace(/\.glm$/, '.uv2');
-			await this.write_file(uv2_path, buf);
+			await this.write_file(uv2_path, this.uv2_file(this.glm_surfaces));
 			result.secondUVs = uv2_path;
 		}
 
