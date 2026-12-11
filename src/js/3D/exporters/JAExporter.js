@@ -72,7 +72,7 @@ let item_tables = null;	// display id -> item ids (read once)
  * among them). Name rules (_1h_ / _2h_, staff, polearm) only when no item uses it.
  */
 const weapon_item_info = async (file_data_id, file_name) => {
-	const tally = new Map();
+	const tally = new Map(), names = new Map();
 	try {
 		await DBItemDisplays.initializeItemDisplays();
 		const displays = (DBItemDisplays.getItemDisplaysByFileDataID(file_data_id) ?? []).map(d => d.ID);
@@ -98,6 +98,11 @@ const weapon_item_info = async (file_data_id, file_name) => {
 						continue;
 					const key = item.SheatheType + ':' + (item.InventoryType === 17 ? 2 : 1);
 					tally.set(key, (tally.get(key) ?? 0) + 1);
+					if (!names.has(key)) {
+						const sparse = await db2.ItemSparse.getRow(item_id);
+						if (sparse?.Display_lang)
+							names.set(key, sparse.Display_lang);
+					}
 				}
 			}
 		}
@@ -107,11 +112,11 @@ const weapon_item_info = async (file_data_id, file_name) => {
 	if (tally.size > 0) {
 		const [key, count] = [...tally].sort((a, b) => b[1] - a[1])[0];
 		const [sheathe, hands] = key.split(':').map(Number);
-		return { sheathe, hands, source: count + ' item(s)' };
+		return { sheathe, hands, source: count + ' item(s)', item: names.get(key) ?? null };
 	}
 	const name = String(file_name ?? '').toLowerCase();
 	const two = /_2h_|staff|polearm/.test(name);
-	return { sheathe: /staff|polearm/.test(name) ? 2 : two ? 1 : 3, hands: two ? 2 : 1, source: 'file name' };
+	return { sheathe: /staff|polearm/.test(name) ? 2 : two ? 1 : 3, hands: two ? 2 : 1, source: 'file name', item: null };
 };
 const grip_vec = (v) => WEAPON_GRIP.map(r => r[0] * v[0] + r[1] * v[1] + r[2] * v[2]);
 // a tag's x and y axes given the weapon's own axes there: the frame turned back by the grip
@@ -2671,7 +2676,9 @@ class JAExporter {
 			const sab = [
 				s.name,
 				'{',
-				'\tname\t\t"' + this.name + '"',
+				// the name shown in the game: the WoW item's (a model file may be named after another weapon:
+				// sword_2h_ashbringer02 in blue is Thunderfury)
+				'\tname\t\t"' + (worn.item ? worn.item.replace(/"/g, "'") : this.name) + '"',
 				'\tsaberType\t' + (s.staff ? 'SABER_STAFF' : 'SABER_SINGLE'),
 				'\tsaberModel\t"' + result.model + '"',
 				...(s.staff ? ['\tnumBlades\t2'] : []),
