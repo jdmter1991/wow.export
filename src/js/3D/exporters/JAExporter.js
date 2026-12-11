@@ -58,9 +58,10 @@ const silent_wav = () => {
 	b.writeUInt32LE(44100, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(n * 2, 40);
 	return b;
 };
-// a held weapon keeps its whole mesh at every detail level: thin blades and spikes break when reduced (the
-// Titanargus scythe's blade folded out at the lower levels), and a weapon is a small part of what is drawn
-const WEAPON_LODS = [1, 1, 1];
+// a held weapon has one detail level, its whole mesh: the layers WoW draws with the second UV set get it only at
+// the first level (model.uv2), so lower levels smeared the Titanargus scythe's energy into fog; and a weapon is a
+// small part of what is drawn
+const WEAPON_LODS = [1];
 const grip_vec = (v) => WEAPON_GRIP.map(r => r[0] * v[0] + r[1] * v[1] + r[2] * v[2]);
 // a tag's x and y axes given the weapon's own axes there: the frame turned back by the grip
 const grip_tag_axes = (x, y) => {
