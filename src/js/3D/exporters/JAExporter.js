@@ -1937,10 +1937,11 @@ class JAExporter {
 
 		const events_buf = await Rig.read_game_file(base, 'models/players/_humanoid/animevents.cfg');
 		const short = this.name.slice(0, 18);
-		// On the game's animations the swords are held so that in the dual saber stance they stand where WoW's Ready2H
-		// holds them (the game turns its hands differently from WoW; WoW's own grip would point the blades sideways)
+		// On the game's animations the swords are held so that in the dual saber stance they stand where WoW's ready
+		// stance holds them: Ready1H for a weapon in each hand, Ready2H for one held in both (the game turns its hands
+		// differently from WoW; WoW's own grip would point the blades sideways)
 		const ja_surfaces = surfaces.slice();
-		const ready = (await this.skin_world_at(27)) ?? stand;
+		const ready = (await this.skin_world_at(this.dual_wield ? 26 : 27)) ?? (await this.skin_world_at(this.dual_wield ? 27 : 26)) ?? stand;
 		if (stance_world && ready) {
 			const apply = (m, v, w = 1) => [0, 1, 2].map(r => m[r * 4] * v[0] + m[r * 4 + 1] * v[1] + m[r * 4 + 2] * v[2] + w * m[r * 4 + 3]);
 			const unapply = (m, v, w = 1) => {
@@ -1989,7 +1990,7 @@ class JAExporter {
 				by_id.set(a.id, i);
 		});
 
-		const entries = Rig.choose_motions(cfg_buf.toString('latin1'), new Set(by_id.keys()));
+		const entries = Rig.choose_motions(cfg_buf.toString('latin1'), new Set(by_id.keys()), this.dual_wield);
 
 		// one run of frames per WoW animation used; frame 0 is the bind pose
 		const seqs = new Map();
@@ -2148,6 +2149,8 @@ class JAExporter {
 		this.equipment_report = [];
 		// on the game's skeleton the weapons are sabers of their own, not part of the body
 		this.humanoid_rig = this.kind === 'skeletal' && opts.rig === 'humanoid';
+		// a weapon in each hand: WoW plays him with its dual-wield animations (Ready1H, main and off-hand attacks)
+		this.dual_wield = [1, 2].every(id => this.equipment.some(eq => eq.attachmentId === id));
 		for (const eq of this.equipment) {
 			if (this.humanoid_rig && (eq.attachmentId === 1 || eq.attachmentId === 2)) {
 				this.equipment_report.push({ piece: eq.name, model: eq.m2?.name, sections: 0, bolt: 'left out: held as a saber' });

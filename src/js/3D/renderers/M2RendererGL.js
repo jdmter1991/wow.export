@@ -892,20 +892,21 @@ class M2RendererGL {
 	 * @param {boolean} [shared_bones=false] True when the bones come from the character.
 	 */
 	updateAttached(delta_time, shared_bones = false) {
-		if (!this.effects_renderer)
-			return;
-
 		if (shared_bones || this.use_external_bones) {
-			this.effects_renderer.update(delta_time, true);
+			this.effects_renderer?.update(delta_time, true);
 			return;
 		}
 
-		// items play their first sequence in game; bone-driven ribbons need it
+		// Items play Stand in game, as in the models tab: bone-driven ribbons and a blade's moving
+		// texture (Taeshalach's flowing fire) need it, with or without particle effects.
 		if (this.current_animation === null && !this._attached_anim_requested && this.bones) {
 			this._attached_anim_requested = true;
-			const source = this.skelLoader || this.m2;
-			if (source.animations?.length > 0)
-				this.playAnimation(0).catch(() => {});
+			const anims = (this.skelLoader || this.m2).animations || [];
+			let index = anims.findIndex(a => a.id === 0 && a.variationIndex === 0);
+			if (index < 0 && anims.length > 0)
+				index = 0;
+			if (index >= 0)
+				this.playAnimation(index).catch(() => {});
 		}
 
 		this.updateAnimation(delta_time);

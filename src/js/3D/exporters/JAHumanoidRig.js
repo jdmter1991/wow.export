@@ -633,8 +633,10 @@ const RETARGET_SOURCE = {
 // ---- which WoW animation plays a game animation (the version on WoW's own motions) -----------------------------------
 // WoW animation ids (AnimationData): 0 Stand, 1 Death, 4 Walk, 5 Run, 6 Dead, 8 StandWound, 9 CombatWound, 11/12 ShuffleLeft/Right,
 // 13 WalkBackwards, 17 Attack1H, 18 Attack2H, 19 Attack2HL, 21/22/23 Parry1H/2H/2HL, 26 Ready1H, 27 Ready2H, 30 Dodge,
-// 31 SpellPrecast, 32 SpellCast, 36 Block, 37 JumpStart, 38 Jump, 39 JumpEnd, 40 Fall, 41 SwimIdle, 42 Swim, 87 AttackOff, 1322 CombatAbilityDualWield01
+// 31 SpellPrecast, 32 SpellCast, 36 Block, 37 JumpStart, 38 Jump, 39 JumpEnd, 40 Fall, 41 SwimIdle, 42 Swim, 85 Attack1HPierce,
+// 87 AttackOff, 88 AttackOffPierce, 1102 SpecialDual, 1322 CombatAbilityDualWield01
 // First rule that matches wins; each lists WoW animations in order of preference. Swings take turns over the attack list.
+// 'ready' and 'parry' are the stance and parry of the way he holds his weapons: two-handed, or one in each hand.
 const MOTION_RULES = [
 	[/DEATH/, [1]],
 	[/DEAD/, [6, 1]],
@@ -645,30 +647,38 @@ const MOTION_RULES = [
 	[/JUMP/, [37, 38]],
 	[/ROLL|DODGE/, [30, 0]],
 	[/PAIN|_HIT|KNOCKDOWN|GETUP/, [9, 8, 0]],
-	[/^(BOTH|TORSO)_(D|P|K|V|B|H)\d_|PARRY|BLOCK|DEFLECT|KNOCKAWAY|BOUNCE|BROKEN|SABERBLOCK/, [22, 21, 36, 27]],
+	[/^(BOTH|TORSO)_(D|P|K|V|B|H)\d_|PARRY|BLOCK|DEFLECT|KNOCKAWAY|BOUNCE|BROKEN|SABERBLOCK/, ['parry']],
 	[/^(BOTH|TORSO)_A\d_|ATTACK|_STAB|_SPIN|LUNGE|_SPECIAL|SABERPULL|SABERTHROW|_CUT|_SWING|_SLASH|MELEE/, ['swing']],
-	[/^(BOTH|TORSO)_(S|R|T)\d_/, [27, 26, 0]],
+	[/^(BOTH|TORSO)_(S|R|T)\d_/, ['ready']],
 	[/FORCE|GESTURE|POWER|GRIP|LIGHTNING|HEAL|PUSH|PULL|RAGE|DRAIN|ABSORB|PROTECT|MINDTRICK/, [32, 31, 0]],
 	[/STRAFE.*LEFT|_LEFT1?$|WALKLEFT|RUNLEFT/, [11, 4]],
 	[/STRAFE.*RIGHT|_RIGHT1?$|WALKRIGHT|RUNRIGHT/, [12, 4]],
 	[/WALKBACK|RUNBACK|BACKWARD/, [13, 4]],
 	[/WALK/, [4, 5]],
 	[/RUN|SPRINT/, [5, 4]],
-	[/SABER.*STANCE|READY|_STAND[2-6]|ATTACK_STANCE|COMBAT/, [27, 26, 0]],
+	[/SABER.*STANCE|READY|_STAND[2-6]|ATTACK_STANCE|COMBAT/, ['ready']],
 	[/STAND|IDLE|CROUCH|SIT|KNEEL|MEDITATE|GUARD/, [0]],
 	[/.*/, [0]]
 ];
-// Attack2H, AttackOff (the off hand), Attack2HL, CombatAbilityDualWield01, Attack1H
-const MOTION_SWINGS = [18, 87, 19, 1322, 17];
+// One weapon in both hands: Ready2H, Parry2H, and Attack2H, Attack2HL, Attack1H.
+// A weapon in each hand (as WoW plays a dual-wielder): Ready1H, Parry1H, and the main and off hand taking turns:
+// Attack1H, AttackOff, Attack1HPierce, AttackOffPierce, CombatAbilityDualWield01, SpecialDual.
+const MOTION_SETS = {
+	two_hand: { ready: [27, 26, 0], parry: [22, 21, 36, 27], swing: [18, 19, 17] },
+	dual: { ready: [26, 27, 0], parry: [21, 22, 36, 26], swing: [17, 87, 85, 88, 1322, 1102, 18] }
+};
 const MOTION_LOOPED = new Set([0, 4, 5, 11, 12, 13, 26, 27, 38, 40, 41, 42]);
 
 /**
  * Pick the WoW animation for every game animation of the game's animation.cfg.
  * @param {string} cfg_text the game's models/players/_humanoid/animation.cfg
  * @param {Set<number>} have WoW animation ids the character has
+ * @param {boolean} [dual=false] he holds a weapon in each hand
  * @returns {{ name, frames, loop, fps, wow }[]} game entries with their length, and the WoW id (-1: none)
  */
-const choose_motions = (cfg_text, have) => {
+const choose_motions = (cfg_text, have, dual = false) => {
+	const set = MOTION_SETS[dual ? 'dual' : 'two_hand'];
+	const MOTION_SWINGS = set.swing.filter(id => have.has(id));
 	const out = [];
 	let swing = 0;
 	for (const line of cfg_text.split(/\r?\n/)) {
@@ -682,7 +692,7 @@ const choose_motions = (cfg_text, have) => {
 			if (!re.test(name))
 				continue;
 
-			const ids = list[0] === 'swing' ? MOTION_SWINGS.map((_, k) => MOTION_SWINGS[(swing + k) % MOTION_SWINGS.length]) : list;
+			const ids = list[0] === 'swing' ? MOTION_SWINGS.map((_, k) => MOTION_SWINGS[(swing + k) % MOTION_SWINGS.length]) : (set[list[0]] ?? list);
 			wow = ids.find(id => have.has(id)) ?? -1;
 			if (list[0] === 'swing')
 				swing++;
