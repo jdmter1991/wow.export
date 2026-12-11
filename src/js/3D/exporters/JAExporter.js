@@ -1736,7 +1736,7 @@ class JAExporter {
 
 		// The hands' saber tags where WoW holds its weapons: the weapon's own axes on the hand (a saber of a WoW weapon is
 		// that weapon's model: its +z is WoW's +x, its +x WoW's up, its +y WoW's side), so it lies in his hand as in WoW
-		// in every pose. A tag's frame: its first column is -(the triangle's y), its second the triangle's x.
+		// in every pose. A model bolted to a tag takes the tag's frame as its own: the columns are the triangle's x and y (the engine's G2_ProcessSurfaceBolt; bolted effects turn it another way).
 		// (WoW's weapon bones rest at the model's origin and reach the hand only in an animation: the grip is taken from
 		// the first frame of Stand, as where the weapon bone sits on the hand, carried back to the hand's rest place)
 		const hand_tags = new Map();
@@ -1756,7 +1756,7 @@ class JAExporter {
 			const rest = (v, w) => unapply(H, apply(W, v, w), w);
 			const p = rest(mul_axes(this.axes, att.position[0], att.position[2], -att.position[1]).map(v => v * this.scale), 1);
 			const saber_x = to_ja(rest(mul_axes(this.axes, 0, 1, 0), 0)), saber_y = to_ja(rest(mul_axes(this.axes, 0, 0, 1), 0));
-			hand_tags.set(tag, rigid_tag(tag, own.T(to_ja(p)), saber_y, saber_x.map(v => -v), fit.ja_bone(hand)));
+			hand_tags.set(tag, rigid_tag(tag, own.T(to_ja(p)), saber_x, saber_y, fit.ja_bone(hand)));
 		}
 
 		// the game's other tags (feet, head, caps...), moved with their bone to his joints
@@ -1967,7 +1967,7 @@ class JAExporter {
 				const p = unapply(Mh, own.T(to_ja(apply(Wr, mul_axes(this.axes, att.position[0], att.position[2], -att.position[1]).map(v => v * this.scale)))));
 				const axis = (v) => unapply(Mh, to_ja(apply(Wr, mul_axes(this.axes, ...v), 0)), 0);
 				const saber_x = axis([0, 1, 0]), saber_y = axis([0, 0, 1]);
-				ja_surfaces[k] = rigid_tag(tag, p, saber_y, saber_x.map(v => -v), fit.ja_bone(hand));
+				ja_surfaces[k] = rigid_tag(tag, p, saber_x, saber_y, fit.ja_bone(hand));
 			}
 		}
 
