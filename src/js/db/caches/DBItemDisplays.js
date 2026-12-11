@@ -41,7 +41,8 @@ const initializeItemDisplays = async () => {
 				if (itemDisplayTexFileDataIDs === undefined)
 					continue;
 
-				const display = { ID: itemDisplayInfoID, textures: itemDisplayTexFileDataIDs };
+				// particleColorID: the appearance's particle colours (an artifact's red or green flames)
+				const display = { ID: itemDisplayInfoID, textures: itemDisplayTexFileDataIDs, particleColorID: itemDisplayInfoRow.ParticleColorID ?? 0 };
 				if (itemDisplays.has(modelFileDataID))
 					itemDisplays.get(modelFileDataID).push(display);
 				else

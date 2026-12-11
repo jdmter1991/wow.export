@@ -334,6 +334,8 @@ class M2RendererGL {
 		this.data = data;
 		this.ctx = gl_context;
 		this.gl = gl_context.gl;
+		// render() takes a pass: 'opaque', 'blended' or 'all'
+		this.supports_passes = true;
 		this.reactive = reactive;
 		this.useRibbon = useRibbon;
 
@@ -1630,18 +1632,31 @@ class M2RendererGL {
 	 * @param {Float32Array} view_matrix
 	 * @param {Float32Array} projection_matrix
 	 */
-	render(view_matrix, projection_matrix) {
+	/**
+	 * Recolour the particles of colour sets 11-13 as an item appearance does (ItemDisplayInfo.ParticleColorID: an
+	 * artifact's red or green flames on a model whose own particles are another colour).
+	 * @param {{Start: number[], MID: number[], End: number[]}|null} row ParticleColor row: three ARGB colours per set.
+	 */
+	setParticleColors(row) {
+		const rgb = (v) => [((v >>> 16) & 255) / 255, ((v >>> 8) & 255) / 255, (v & 255) / 255];
+		this.particle_colors = row ? [0, 1, 2].map(s => [rgb(row.Start[s]), rgb(row.MID[s]), rgb(row.End[s])]) : null;
+		if (this.effects_renderer?.runtime)
+			this.effects_renderer.runtime.replacement_colors = this.particle_colors;
+	}
+
+	render(view_matrix, projection_matrix, pass = 'all') {
 		if (!this.shader)
 			return;
 
 		if (this.draw_calls.length > 0)
-			this._render_geometry(view_matrix, projection_matrix);
+			this._render_geometry(view_matrix, projection_matrix, pass);
 
 		// emitters draw after the model so they blend over it
-		this.effects_renderer?.render(view_matrix, projection_matrix);
+		if (pass !== 'opaque')
+			this.effects_renderer?.render(view_matrix, projection_matrix);
 	}
 
-	_render_geometry(view_matrix, projection_matrix) {
+	_render_geometry(view_matrix, projection_matrix, pass = 'all') {
 
 		const gl = this.gl;
 		const ctx = this.ctx;
@@ -1704,6 +1719,11 @@ class M2RendererGL {
 		// render each draw call
 		for (const dc of sorted_calls) {
 			if (!dc.visible)
+				continue;
+
+			// a character and the pieces it holds draw their solid parts first and their blended parts after, as in
+			// WoW: else a blended part (a blade's flames, which write no depth) is painted over by a piece drawn later
+			if (pass !== 'all' && (dc.blend_mode <= GLContext.BlendMode.ALPHA_KEY) !== (pass === 'opaque'))
 				continue;
 
 			// set material uniforms

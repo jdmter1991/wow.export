@@ -704,6 +704,10 @@ async function update_equipment_models(core) {
 					if (display.textures)
 						await renderer.applyReplaceableTextures({ textures: display.textures });
 
+					// the appearance's particle colours (the red Warswords' pommel fire on a model whose own fire is blue)
+					if (display.particleColorID)
+						renderer.setParticleColors((await db2.ParticleColor.getRow(display.particleColorID)) ?? null);
+
 					renderers.push({ renderer, attachment_id, is_collection_style });
 					log.write('Loaded attachment model %d for slot %d attachment %d (item %d)', file_data_id, slot_id, attachment_id, item_id);
 				} catch (e) {
@@ -746,6 +750,10 @@ async function update_equipment_models(core) {
 					// use matching texture for this model index
 					if (display.textures)
 						await renderer.applyReplaceableTextures({ textures: display.textures });
+
+					// the appearance's particle colours (the red Warswords' pommel fire on a model whose own fire is blue)
+					if (display.particleColorID)
+						renderer.setParticleColors((await db2.ParticleColor.getRow(display.particleColorID)) ?? null);
 
 					renderers.push(renderer);
 					log.write('Loaded collection model %d for slot %d (item %d)', file_data_id, slot_id, item_id);

@@ -150,13 +150,35 @@ const sprite_shader = (name, maps, blend, fps, bloom, mirror = true) => {
 };
 
 /**
+ * An item appearance's particle colours (ItemDisplayInfo.ParticleColorID) in place of the colour tracks of the
+ * emitters of colour sets 11-13, as WoW draws them: the red Warswords' pommel fire is blue in the model itself.
+ * @param {object|null} data build_effects_export result
+ * @param {number[][][]|null} sets [set][start|mid|end] = [r, g, b], 0..1
+ */
+const with_particle_colors = (data, sets) => {
+	if (!data || !sets)
+		return data;
+
+	for (const p of data.particles) {
+		const set = p.particleColorIndex >= 11 && p.particleColorIndex <= 13 ? sets[p.particleColorIndex - 11] : null;
+		if (!set)
+			continue;
+
+		const times = p.colorTrack?.values?.length === 3 ? p.colorTrack.times : [0, 0.5, 1];
+		p.colorTrack = { times, values: set.map(c => c.map(v => v * 255)) };
+	}
+
+	return data;
+};
+
+/**
  * @param {M2Loader} m2
  * @param {object} ctx { name, kind, axes, scale, resolve_texture(index), export_texture(id), export_texture_cells(id, rows, cols), issue(text), origin: [3] }
  * @returns {Promise<{ files: {path, data}[], shaders: string[], summary: object, bladeEffect: string|null }>}
  */
 const convert_effects = async (m2, ctx) => {
 	const result = { files: [], shaders: [], nativeShaders: [], summary: { particleEmitters: 0, ribbonEmitters: 0, converted: 0, skipped: [], effect: null, playEveryMs: null, notes: [] }, bladeEffect: null };
-	const data = build_effects_export(m2, {});
+	const data = with_particle_colors(build_effects_export(m2, {}), ctx.particleColors);
 	if (data === null)
 		return result;
 
@@ -562,7 +584,7 @@ const convert_effects = async (m2, ctx) => {
 	// The complete emitter data, for an engine that simulates WoW emitters itself (NicJK).
 	// The original game ignores this file and plays the .efx above.
 	{
-		const full = build_effects_export(m2, {});
+		const full = with_particle_colors(build_effects_export(m2, {}), ctx.particleColors);
 		const tex_paths = {};
 		for (const t of full.textures) {
 			const id = ctx.resolve_texture(t.index);

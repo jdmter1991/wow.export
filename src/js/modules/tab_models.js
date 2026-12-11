@@ -6,6 +6,7 @@ const listfile = require('../casc/listfile');
 const EncryptionError = require('../casc/blte-reader').EncryptionError;
 const InstallType = require('../install-type');
 const listboxContext = require('../ui/listbox-context');
+const db2 = require('../casc/db2');
 
 const DBModelFileData = require('../db/caches/DBModelFileData');
 const DBItemDisplays = require('../db/caches/DBItemDisplays');
@@ -136,8 +137,13 @@ const preview_model = async (core, file_name) => {
 
 				clean_skin_name += ' (' + display.ID + ')';
 
-				if (active_skins.has(skin_name))
+				if (active_skins.has(skin_name)) {
+					// displays with the same textures: keep the one that also colours the particles (the red
+					// Warswords: 148429 has no particle colours, 158093 has the red ones of the item in game)
+					if (!active_skins.get(skin_name).particleColorID && display.particleColorID)
+						active_skins.set(skin_name, display);
 					continue;
+				}
 
 				skin_list.push({ id: skin_name, label: clean_skin_name });
 				active_skins.set(skin_name, display);
@@ -723,6 +729,10 @@ module.exports = {
 				selected_variant_texture_ids = [...display.textures];
 
 			active_renderer.applyReplaceableTextures(display);
+
+			// an item skin's particle colours (the red Warswords' pommel fire; the model's own fire is blue)
+			const pc = display.particleColorID ? await db2.ParticleColor.getRow(display.particleColorID) : null;
+			active_renderer.setParticleColors?.(pc ?? null);
 		});
 
 		const state = get_view_state(this.$core);

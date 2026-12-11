@@ -463,7 +463,7 @@ const export_model = async (options) => {
 				}
 			}
 
-			const ja = new JAExporter(m2, { fileDataID: file_data_id, variantTextures: variant_textures, geosetMask: geoset_mask });
+			const ja = new JAExporter(m2, { fileDataID: file_data_id, variantTextures: variant_textures, geosetMask: geoset_mask, particleColors: active_renderer?.particle_colors ?? null });
 			const ja_result = await ja.export(ja_root, {
 				name: ja_name,
 				fileName: file_name,

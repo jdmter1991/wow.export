@@ -162,6 +162,8 @@ class JAExporter {
 		this.dataTextures = opts.dataTextures ?? new Map();
 		// equipment on a character: { name, m2, renderer, textures, attachmentId, collection, boneIndices }
 		this.equipment = opts.equipment ?? [];
+		// the item skin's particle colours ([set][start|mid|end] = [r, g, b]): an artifact's red pommel fire
+		this.particleColors = opts.particleColors ?? null;
 		this.src = { m2, variantTextures: this.variantTextures, dataTextures: this.dataTextures, geosetMask: this.geosetMask, prefix: '' };
 		this.issues = [];
 		this.files = [];
@@ -1788,6 +1790,7 @@ class JAExporter {
 			this.src = src;
 			const off = mul_axes(this.axes, attachment.position[0], attachment.position[2], -attachment.position[1]).map(v => v * this.scale);
 			const eq_fx = await convert_effects(eq.m2, {
+				particleColors: eq.renderer?.particle_colors ?? null,
 				name: (this.name.slice(0, 12) + '_' + slug(eq.name, 14)),
 				kind: this.kind,
 				axes: this.axes,
@@ -2415,6 +2418,7 @@ class JAExporter {
 			ribbon_path: (position, bone) => this.ribbon_path(position, bone),
 			origin: this.kind === 'weapon' ? [0, 0, this.saber.bladeStart] : [0, 0, 0],
 			bolt: this.kind === 'weapon' ? '*blade1' : null,
+			particleColors: this.particleColors,
 			bloom: core.view.config.jaEffectsBloom === true,
 			issue: (t) => this.issue(t)
 		});
@@ -2458,6 +2462,7 @@ class JAExporter {
 			this.src = src;
 			const off = attachment ? mul_axes(this.axes, attachment.position[0], attachment.position[2], -attachment.position[1]).map(v => v * this.scale) : [0, 0, 0];
 			const eq_fx = await convert_effects(eq.m2, {
+				particleColors: eq.renderer?.particle_colors ?? null,
 				name: (this.name.slice(0, 12) + '_' + slug(eq.name, 14)),
 				kind: this.kind,
 				axes: this.axes,

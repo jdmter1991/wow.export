@@ -345,9 +345,12 @@ module.exports = {
 				activeRenderer.setHandGrip(close_right, close_left);
 			}
 
-			// render model
+			// the model and every piece on it: placed and animated first, then drawn in two passes (solid parts of all
+			// of them, then their blended parts), as WoW draws a scene; drawn one model at a time, a blended part
+			// (Taeshalach's flames, which write no depth) is painted over by a piece drawn after it
+			const scene = [];
 			if (activeRenderer && activeRenderer.render)
-				activeRenderer.render(this.camera.view_matrix, this.camera.projection_matrix);
+				scene.push(activeRenderer);
 
 			if (equipment_renderers && activeRenderer) {
 				const char_bone_matrices = activeRenderer.bone_matrices;
@@ -378,7 +381,7 @@ module.exports = {
 						// effects of the item follow the item, not the character root
 						renderer.updateAttached?.(deltaTime, is_collection_style);
 
-						renderer.render(this.camera.view_matrix, this.camera.projection_matrix);
+						scene.push(renderer);
 					}
 				}
 			}
@@ -406,7 +409,7 @@ module.exports = {
 							renderer.setTransformMatrix(char_model_matrix);
 
 						renderer.updateAttached?.(deltaTime, true);
-						renderer.render(this.camera.view_matrix, this.camera.projection_matrix);
+						scene.push(renderer);
 					}
 				}
 			}
@@ -430,9 +433,16 @@ module.exports = {
 						renderer.setTransformMatrix(char_model_matrix);
 
 					renderer.updateAttached?.(deltaTime, true);
-					renderer.render(this.camera.view_matrix, this.camera.projection_matrix);
+					scene.push(renderer);
 				}
 			}
+
+			const view = this.camera.view_matrix, projection = this.camera.projection_matrix;
+			for (const renderer of scene)
+				renderer.render(view, projection, renderer.supports_passes ? 'opaque' : 'all');
+			for (const renderer of scene)
+				if (renderer.supports_passes)
+					renderer.render(view, projection, 'blended');
 
 			requestAnimationFrame(() => this.render());
 		},

@@ -93,7 +93,9 @@ const initialize = async () => {
 				modelOptions: model_options,
 				textures: texture_file_data_ids,
 				geosetGroup: geoset_group,
-				attachmentGeosetGroup: attachment_geoset_group
+				attachmentGeosetGroup: attachment_geoset_group,
+				// ParticleColor row that recolours the model's particles of colour sets 11-13 (an artifact's tint)
+				particleColorID: row.ParticleColorID ?? 0
 			});
 		}
 
@@ -220,7 +222,8 @@ const get_item_display = (item_id, race_id, gender_index, modifier_id, shoulder_
 		models: models,
 		textures: data.textures,
 		geosetGroup: data.geosetGroup,
-		attachmentGeosetGroup: data.attachmentGeosetGroup
+		attachmentGeosetGroup: data.attachmentGeosetGroup,
+		particleColorID: data.particleColorID
 	};
 };
 
@@ -296,7 +299,8 @@ const get_display_data = (display_id, race_id, gender_index) => {
 		models,
 		textures: data.textures,
 		geosetGroup: data.geosetGroup,
-		attachmentGeosetGroup: data.attachmentGeosetGroup
+		attachmentGeosetGroup: data.attachmentGeosetGroup,
+		particleColorID: data.particleColorID
 	};
 };
 
