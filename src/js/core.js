@@ -309,7 +309,8 @@ const makeNewView = () => {
 			{ label: 'Export Minimap Tiles', value: 'MINIMAP' },
 			{ label: 'Export Raw', value: 'RAW' },
 			{ label: 'Export Heightmaps', value: 'HEIGHTMAPS' },
-			{ label: 'Export Jedi Academy Map', value: 'JA' }
+			{ label: 'Export Jedi Academy Map', value: 'JA' },
+			{ label: 'Export Jedi Academy Map (NicJK tworld)', value: 'JA_TWORLD' }
 		],
 		menuButtonTextureQuality: [
 			{ label: 'Alpha Maps', value: -1 },

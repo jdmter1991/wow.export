@@ -12,6 +12,7 @@ const BLPFile = require('../casc/blp');
 const WDTLoader = require('../3D/loaders/WDTLoader');
 const ADTExporter = require('../3D/exporters/ADTExporter');
 const JAMapBuilder = require('../3D/exporters/JAMapBuilder');
+const JATWorldBuilder = require('../3D/exporters/JATWorldBuilder');
 const ADTLoader = require('../3D/loaders/ADTLoader');
 const ExportHelper = require('../casc/export-helper');
 const WMOExporter = require('../3D/exporters/WMOExporter');
@@ -640,6 +641,58 @@ module.exports = {
 				await this.export_selected_map_as_heightmaps();
 			else if (format === 'JA')
 				await this.export_selected_map_as_ja();
+			else if (format === 'JA_TWORLD')
+				await this.export_selected_map_as_ja_tworld();
+		},
+
+		/**
+		 * Jedi Academy map for NicJK: export the selected tiles as OBJ (terrain with baked textures, buildings, doodads
+		 * and the doodads inside buildings), then write the drawn world as maps/<name>.tworld (every model once, its
+		 * placements as instances) and the collision BSP (ground and buildings, player starts, sky) into the game folder
+		 * (jaMapGame, a mod folder such as GameData/nicjk; or next to the export).
+		 */
+		async export_selected_map_as_ja_tworld(name, title) {
+			const core = this.$core;
+			const config = core.view.config;
+
+			if (core.view.mapViewerSelection.length === 0)
+				return core.setToast('error', 'No tiles selected; hold shift and click on a map tile to select it.', null, -1);
+
+			if (!(config.exportMapQuality > 0))
+				return core.setToast('error', 'A Jedi Academy map needs baked terrain textures: pick a texture size (not Alpha Maps / None) as the terrain texture quality.', null, -1);
+
+			const keep = {};
+			for (const [k, v] of Object.entries({ mapsIncludeWMO: true, mapsIncludeWMOSets: true, mapsIncludeM2: true, mapsIncludeHoles: true, mapsIncludeGameObjects: false, enableSharedChildren: false }))
+				[keep[k], config[k]] = [config[k], v];
+			try {
+				await this.export_selected_map();
+			} finally {
+				Object.assign(config, keep);
+			}
+
+			const dir = ExportHelper.getExportPath(path.join('maps', selected_map_dir));
+			core.setToast('progress', 'Building the Jedi Academy world file from the exported tiles...', null, -1, false);
+
+			try {
+				const builder = new JATWorldBuilder(dir, name || ('wow_' + selected_map_dir), {
+					game: config.jaMapGame || undefined,
+					tools: config.jaMapTools || null,
+					python: config.jaMapPython || 'py',
+					title: title || selected_map_name || selected_map_dir,
+					log: (text) => log.write(text)
+				});
+
+				const report = await builder.build();
+				if (config.jaMapTools) {
+					core.setToast('progress', 'Writing the collision BSP...', null, -1, false);
+					report.bsp = await builder.compile();
+				}
+				core.view.jaExportLast = report;
+				core.setToast('success', util.format('Jedi Academy map %s: %d tiles, %d buildings, %d doodads, %d player starts', builder.name, report.stats.tiles, report.stats.wmo, report.stats.m2 + report.stats.doodadsInWmo, report.spawns), { 'Open folder': () => nw.Shell.openItem(builder.game) }, -1);
+			} catch (e) {
+				log.write('Jedi Academy tworld build failed: %s', e.stack ?? e.message);
+				core.setToast('error', 'Jedi Academy map build failed: ' + e.message, { 'View Log': () => log.openRuntimeLog() }, -1);
+			}
 		},
 
 		/**

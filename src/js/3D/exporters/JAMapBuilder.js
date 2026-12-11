@@ -575,6 +575,10 @@ class JAMapBuilder {
 }
 
 module.exports = JAMapBuilder;
+module.exports.read_obj = read_obj;
+module.exports.read_mtl = read_mtl;
+module.exports.read_csv = read_csv;
+module.exports.angles_matrix = angles_matrix;
 
 // command line
 if (require.main === module) {
