@@ -512,11 +512,13 @@ class JAExporter {
 	}
 
 	/**
-	 * An animated brightness (a texture weight) as small grey images of one loop, for a layer that multiplies
-	 * a stage ("layerModulate", NicJK): { maps, fps, mean } or null when the track does not change.
-	 * Nine levels; frames repeat their files.
+	 * An animated brightness (a texture weight, or a colour's alpha) over one loop, as a curve for a layer that
+	 * multiplies a stage ("layerModulate", NicJK): a 256 x 1 grey image of the loop that the layer slides along
+	 * at the loop's speed, every vertex on the same point of it, so the filtering blends between samples and the
+	 * pulse is smooth (an animMap holds 32 frames: a few a second on a loop of several seconds).
+	 * @returns {Promise<{ map, speed, mean }|null>} speed in images a second; null when the track does not change
 	 */
-	async bake_weight_pulse(track) {
+	async bake_pulse_curve(track) {
 		const m2 = this.src.m2;
 		const k = track?.timestamps?.findIndex(t => t && t.length > 1) ?? -1;
 		if (k < 0)
@@ -548,29 +550,24 @@ class JAExporter {
 			return values[values.length - 1];
 		};
 
-		const frames = Math.max(2, Math.min(32, Math.round(loop / 1000 * 30)));
-		const LEVELS = 9;
-		const level_maps = new Map();
-		const maps = [];
+		const WIDTH = 256;
+		const out = new Uint8Array(WIDTH * 4);
 		let mean = 0;
-		for (let fI = 0; fI < frames; fI++) {
-			const v = sample(loop * fI / frames);
-			mean += v / frames;
-			const level = Math.round(v * (LEVELS - 1));
-			if (!level_maps.has(level)) {
-				const g = Math.round(255 * level / (LEVELS - 1));
-				const out = new Uint8Array(4 * 4 * 4);
-				for (let i = 0; i < out.length; i += 4) {
-					out[i] = g; out[i + 1] = g; out[i + 2] = g; out[i + 3] = 255;
-				}
-
-				level_maps.set(level, await this.write_pixels('weight_' + level, 4, 4, out));
-			}
-
-			maps.push(level_maps.get(level));
+		for (let x = 0; x < WIDTH; x++) {
+			// (texel x is sampled at (x + 0.5) / WIDTH of the loop)
+			const v = sample(loop * (x + 0.5) / WIDTH);
+			mean += v / WIDTH;
+			const g = Math.round(255 * v);
+			out[x * 4] = g; out[x * 4 + 1] = g; out[x * 4 + 2] = g; out[x * 4 + 3] = 255;
 		}
 
-		return { maps, fps: frames / (loop / 1000), mean: Math.max(0.01, mean) };
+		// one file per curve: same curves share it
+		const key = Buffer.from(out).toString('base64');
+		this.curve_files ??= new Map();
+		if (!this.curve_files.has(key))
+			this.curve_files.set(key, await this.write_pixels('pulse_' + this.curve_files.size, WIDTH, 1, out));
+
+		return { map: this.curve_files.get(key), speed: 1000 / loop, mean: Math.max(0.01, mean) };
 	}
 
 	async bake_multiplied_layer(base_id, over_id, rel, mode = { rgb: 1, alpha: 'mul' }, fit = null) {
@@ -872,10 +869,10 @@ class JAExporter {
 				// an added layer whose texture weight pulses on its own loop: the original game gets the average,
 				// a renderer with "layerModulate" (the .mtr file) multiplies the stage by the pulse itself
 				if (t === 0 && blend >= 3 && weight_track) {
-					const pulse = await this.bake_weight_pulse(weight_track);
+					const pulse = await this.bake_pulse_curve(weight_track);
 					if (pulse) {
 						stage.pulse = pulse;
-						this.issue('mesh section ' + section_index + ': its texture weight pulses in WoW (' + (pulse.maps.length / pulse.fps).toFixed(2) + ' s); the .mtr plays it, the .shader uses the average');
+						this.issue('mesh section ' + section_index + ': its texture weight pulses in WoW (' + (1 / pulse.speed).toFixed(2) + ' s); the .mtr plays it, the .shader uses the average');
 					}
 				}
 
@@ -886,7 +883,9 @@ class JAExporter {
 						stage.frames = flicker.maps;
 						stage.fps = flicker.fps;
 						stage.opacity = weight;
-						this.issue('mesh section ' + section_index + ': its alpha flickers in WoW; baked as a loop of ' + flicker.maps.length + ' frames (' + (flicker.maps.length / flicker.fps).toFixed(2) + ' s)');
+						// the .mtr: the image itself, multiplied by the smooth curve of the alpha
+						stage.flicker = await this.bake_pulse_curve(color_entry.alpha);
+						this.issue('mesh section ' + section_index + ': its alpha flickers in WoW; baked as a loop of ' + flicker.maps.length + ' frames (' + (flicker.maps.length / flicker.fps).toFixed(2) + ' s) for the .shader, a smooth curve for the .mtr');
 					}
 				}
 			}
@@ -947,7 +946,10 @@ class JAExporter {
 					continue;
 				}
 
-				if (st.frames?.length > 1)
+				// (the .mtr draws a flickering image whole and multiplies it by the flicker's curve, below)
+				if (native && st.flicker)
+					out.push('\t{', '\t\tmap ' + st.map);
+				else if (st.frames?.length > 1)
 					out.push('\t{', '\t\tanimMap ' + st.fps.toFixed(3) + ' ' + st.frames.join(' '));
 				else
 					out.push('\t{', '\t\tmap ' + (st.frames?.[0] ?? st.map));
@@ -991,10 +993,13 @@ class JAExporter {
 
 				out.push('\t}');
 
-				// the texture weight's pulse multiplies the stage, on its own loop
-				if (native && st.pulse) {
-					const blend_line = { 3: 'GL_ONE GL_ONE', 4: 'GL_SRC_ALPHA GL_ONE', 7: 'GL_ONE GL_ONE_MINUS_SRC_ALPHA' }[st.blend] ?? blend_func[st.blend];
-					out.push('\t{', '\t\tanimMap ' + st.pulse.fps.toFixed(3) + ' ' + st.pulse.maps.join(' '), '\t\tblendFunc ' + blend_line, '\t\trgbGen identity', '\t\tlayerModulate', '\t}');
+				// the texture weight's pulse and the colour's flicker multiply the stage, each on its own loop: a layer
+				// on one point of its curve, sliding along it (smooth, as WoW plays them)
+				const blend_line = { 3: 'GL_ONE GL_ONE', 4: 'GL_SRC_ALPHA GL_ONE', 7: 'GL_ONE GL_ONE_MINUS_SRC_ALPHA' }[st.blend] ?? blend_func[st.blend];
+				for (const curve of native ? [st.pulse, st.flicker] : []) {
+					if (curve)
+						out.push('\t{', '\t\tmap ' + curve.map, '\t\tblendFunc ' + blend_line, '\t\trgbGen identity', '\t\ttcGen vector ( 0 0 0 ) ( 0 0 0 )',
+							'\t\ttcMod scroll ' + curve.speed.toFixed(5) + ' 0', '\t\tlayerModulate', '\t}');
 				}
 			}
 
