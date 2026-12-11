@@ -66,6 +66,10 @@ const WEAPON_LODS = [1];
 // WoW's sheathe types: where an item is worn when not drawn. Back for two-handers (1), staves and polearms (2),
 // shields (4) and the large ones (5, 7); the hip for one-handers (3) and off-hand items (6).
 const SHEATHE_BACK = new Set([1, 2, 4, 5, 7]);
+// WoW's sheath attachment points (26/27 back, 28 shield, 30/31 staff, 32/33 hips) and which one a sheathe type uses
+// for the main and the off hand: wowhead's model viewer's table (the main hand on the left hip, the off hand on the right)
+const WOW_SHEATH_POINTS = [26, 27, 28, 30, 31, 32, 33];
+const SHEATH_ATTACHMENTS = { 1: [26, 27], 2: [30, 31], 3: [32, 33], 4: [26, 27], 5: [26, 27], 6: [26, 27], 7: [26, 27], 8: [26, 27], 9: [33, 28] };
 let item_tables = null;	// display id -> item ids (read once)
 /**
  * How WoW wears a weapon model: from the items that use it (Item.InventoryType and SheatheType, the most common
@@ -1798,27 +1802,243 @@ class JAExporter {
 			joint: to_ja(mul_axes(this.axes, b.pivot[0], b.pivot[1], b.pivot[2]).map(v => v * this.scale))
 		}));
 
-		const fit = Rig.build_fit(wow_bones, ja);
+		// the lowest points of Kyle's mesh and of his at rest (where the soles are)
+		let wow_sole = Infinity;
+		for (const m of meshes) {
+			for (let i = 2; i < m.mesh.positions.length; i += 3)
+				wow_sole = Math.min(wow_sole, m.mesh.positions[i]);
+		}
+		const soles = { game: Rig.read_glm_min_z(kyle_buf), wow: Number.isFinite(wow_sole) ? wow_sole : 0 };
+
+		// each foot's direction at rest, from the ankle to the tip of the toe (the vertex furthest forward of those that
+		// ride on the foot alone): on Kyle (the game's foot bone) and on him (his WoW foot and the bones below it)
+		const feet = {};
+		{
+			const kyle_verts = Rig.read_glm_rigid_verts(kyle_buf);
+			const below = (b, top) => { for (let k = 0; b >= 0 && k < 64; b = wow_bones[b].parent, k++) if (b === top) return true; return false; };
+			for (const [W, J] of [['L', 'l'], ['R', 'r']]) {
+				const jt = ja.bones.findIndex(b => b.name === J + 'talus'), foot = wow_bones.findIndex(b => b.name === 'Foot' + W);
+				if (jt < 0 || foot < 0)
+					continue;
+				const kj = [ja.bones[jt].base[3], ja.bones[jt].base[7], ja.bones[jt].base[11]];
+				let ktip = null;
+				for (const v of kyle_verts)
+					if (v.bone === jt && (!ktip || v.p[1] < ktip[1]))
+						ktip = v.p;
+				let wtip = null;
+				for (const m of meshes) {
+					const src = m.mesh, n = src.positions.length / 3;
+					for (let v = 0; v < n; v++) {
+						let only_foot = true, any = false;
+						for (let k = 0; k < 4; k++) {
+							const w = src.boneWeights[v * 4 + k], b = src.boneIndices[v * 4 + k] - this.bone_offset;
+							if (!(w > 0))
+								continue;
+							any = true;
+							if (b < 0 || b >= wow_bones.length || !below(b, foot))
+								only_foot = false;
+						}
+						if (!any || !only_foot)
+							continue;
+						const q = to_ja([src.positions[v * 3], src.positions[v * 3 + 1], src.positions[v * 3 + 2]]);
+						if (!wtip || q[1] < wtip[1])
+							wtip = q;
+					}
+				}
+				if (ktip && wtip) {
+					const wj = wow_bones[wow_bones[foot].parent >= 0 ? wow_bones[foot].parent : foot].joint;
+					feet[W] = { game: [ktip[0] - kj[0], ktip[1] - kj[1], ktip[2] - kj[2]], wow: [wtip[0] - wj[0], wtip[1] - wj[1], wtip[2] - wj[2]] };
+				}
+			}
+			result.feetDirections = feet;
+		}
+
+		// the game's stand (first frame of BOTH_STAND1): each leg bone's turn from the bind pose, so his legs can be
+		// fitted to show as in WoW in the idle
+		const stand_turns = {}, stand_world = {};
+		{
+			const m = /^\s*BOTH_STAND1\s+(\d+)/m.exec(cfg_buf.toString('latin1'));
+			const frames = Rig.read_gla_frames(gla_buf);
+			const f_stand = m ? Number(m[1]) : -1;
+			if (f_stand >= 0 && f_stand < frames.numFrames) {
+				const rel = frames.frame(f_stand), w = new Array(ja.bones.length), done = new Array(ja.bones.length).fill(false);
+				const solve = (j) => {
+					if (done[j])
+						return w[j];
+					const p = ja.bones[j].parent, r = Array.from(rel.subarray(j * 12, j * 12 + 12));
+					if (p < 0) {
+						w[j] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+					} else {
+						const a = solve(p), o = new Array(12);
+						for (let row = 0; row < 3; row++) {
+							for (let c = 0; c < 3; c++)
+								o[row * 4 + c] = a[row * 4] * r[c] + a[row * 4 + 1] * r[4 + c] + a[row * 4 + 2] * r[8 + c];
+							o[row * 4 + 3] = a[row * 4] * r[3] + a[row * 4 + 1] * r[7] + a[row * 4 + 2] * r[11] + a[row * 4 + 3];
+						}
+						w[j] = o;
+					}
+					done[j] = true;
+					return w[j];
+				};
+				for (let j = 0; j < ja.bones.length; j++) {
+					const o = solve(j);
+					stand_world[ja.bones[j].name] = o;
+				}
+				for (const name of ['lfemurYZ', 'ltibia', 'ltalus', 'rfemurYZ', 'rtibia', 'rtalus']) {
+					const j = ja.bones.findIndex(b => b.name === name);
+					if (j >= 0) {
+						const o = solve(j);
+						stand_turns[name] = [o[0], o[1], o[2], o[4], o[5], o[6], o[8], o[9], o[10]];
+						stand_world[name] = o;
+					}
+				}
+			}
+		}
+
+		let fit = Rig.build_fit(wow_bones, ja, { soles, feet, stand: stand_turns });
+		// his soles on the floor in the game's stand: the vertices of his feet (riding on the foot alone) as fitted,
+		// posed by the stand; the ankles are raised by what the lowest of them is under the floor (the lowest point
+		// of Kyle's feet in the same stand) and the fit made again
+		{
+			const below = (b, top) => { for (let k = 0; b >= 0 && k < 64; b = wow_bones[b].parent, k++) if (b === top) return true; return false; };
+			let low = Infinity;
+			for (const [W, J] of [['L', 'l'], ['R', 'r']]) {
+				const foot = wow_bones.findIndex(b => b.name === 'Foot' + W), w = stand_world[J + 'talus'];
+				if (foot < 0 || !w)
+					continue;
+				for (const m of meshes) {
+					const src = m.mesh, n = src.positions.length / 3;
+					for (let v = 0; v < n; v++) {
+						let only = true, any = -1;
+						for (let k = 0; k < 4; k++) {
+							const wt = src.boneWeights[v * 4 + k], b = src.boneIndices[v * 4 + k] - this.bone_offset;
+							if (!(wt > 0))
+								continue;
+							if (b < 0 || b >= wow_bones.length || !below(b, foot))
+								only = false;
+							else
+								any = b;
+						}
+						if (!only || any < 0)
+							continue;
+						const p = fit.transform(any, to_ja([src.positions[v * 3], src.positions[v * 3 + 1], src.positions[v * 3 + 2]]));
+						low = Math.min(low, w[8] * p[0] + w[9] * p[1] + w[10] * p[2] + w[11]);
+					}
+				}
+			}
+			// (the floor: where Kyle's own soles are in the same stand - his feet stand on it in the game)
+			let floor = 0;
+			{
+				let k_low = Infinity;
+				for (const v of Rig.read_glm_rigid_verts(kyle_buf)) {
+					const name = ja.bones[v.bone]?.name, w = stand_world[name];
+					if (w && /^[lr]talus$/.test(name))
+						k_low = Math.min(k_low, w[8] * v.p[0] + w[9] * v.p[1] + w[10] * v.p[2] + w[11]);
+				}
+				if (Number.isFinite(k_low))
+					floor = k_low;
+			}
+			if (Number.isFinite(low) && Math.abs(floor - low) > 0.05) {
+				fit = Rig.build_fit(wow_bones, ja, { soles, feet, stand: stand_turns, lift: floor - low });
+				result.standLift = { floor: +floor.toFixed(2), his: +low.toFixed(2), lift: +(floor - low).toFixed(2) };
+			}
+		}
 		for (const t of fit.issues)
 			this.issue(t);
 
 		// He keeps his WoW shape and proportions (only his size changes): the game's bones are moved to his joints, in
 		// skeleton files of his own (one playing the game's animations, one his WoW animations)
 		const own = fit.own;
-		const surfaces = [];
+		const shin_of = { l: ja.bones.findIndex(b => b.name === 'ltibia'), r: ja.bones.findIndex(b => b.name === 'rtibia') };
+		// Two versions: "surfaces" keep his WoW shape (on a skeleton of his own, for his WoW animations); "vsurfaces"
+		// are fitted onto the game's own skeleton piece by piece (the vanilla humanoid's joints: a model like Kyle and
+		// every custom model, playing the game's own _humanoid.gla). A vertex of the fitted one is placed by each WoW
+		// bone that moves it, blended by its weights, so it stays whole across the joints.
+		const surfaces = [], vsurfaces = [];
+		// Rigid shoulder armour on the fitted version: turned so that in the game's stand (its idle) it sits against
+		// the chest as in WoW's own idle (the first frame of Stand) - left on the game's shoulder bone as fitted, the
+		// game's idle lifted and tilted the pauldrons up towards the helmet.
+		// (WoW's skinning matrices turn rest to posed; their rest frames are the model's axes, so a bone's posed turn
+		// is its matrix's; the export's axes become the game's by to_ja: T = [[0,1,0],[-1,0,0],[0,0,1]])
+		const wow_stand = await this.skin_world_at(0);
+		const pad_turn = new Map(); // WoW bone -> 3x3
+		const chest_w = wow_bones.findIndex(b => b.name === 'Chest');
+		const thor = stand_world['thoracic'];
+		const rot3 = (m) => [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]];
+		const tr3 = (m) => [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]];
+		const mm3 = (a, b) => [0, 1, 2].flatMap(r => [0, 1, 2].map(c => a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]));
+		const TJ = [0, 1, 0, -1, 0, 0, 0, 0, 1];
+		const pad_turn_of = (b) => {
+			if (pad_turn.has(b))
+				return pad_turn.get(b);
+			let R = null;
+			const jb = fit.ja_bone(b), Qj = stand_world[ja.bones[jb]?.name];
+			if (wow_stand && chest_w >= 0 && thor && Qj) {
+				const rel_w = mm3(tr3(rot3(wow_stand[chest_w])), rot3(wow_stand[b]));
+				const rel = mm3(mm3(TJ, rel_w), tr3(TJ));
+				R = mm3(mm3(tr3(rot3(Qj)), rot3(thor)), rel);
+			}
+			pad_turn.set(b, R);
+			return R;
+		};
+		// a pauldron point (export space) placed on the fitted version: where WoW's idle has it against the chest, set
+		// on the fitted torso, and carried to the game's shoulder bone so that the game's stand puts it back there
+		const app12 = (m, v, w = 1) => [0, 1, 2].map(r => m[r * 4] * v[0] + m[r * 4 + 1] * v[1] + m[r * 4 + 2] * v[2] + w * m[r * 4 + 3]);
+		const inv12 = (m) => {
+			const R = tr3(rot3(m)), t = [m[3], m[7], m[11]];
+			const it = [0, 1, 2].map(r => -(R[r * 3] * t[0] + R[r * 3 + 1] * t[1] + R[r * 3 + 2] * t[2]));
+			return [R[0], R[1], R[2], it[0], R[3], R[4], R[5], it[1], R[6], R[7], R[8], it[2]];
+		};
+		const pad_place = (b, v) => {
+			const jb = fit.ja_bone(b), Qj = stand_world[ja.bones[jb]?.name];
+			if (!wow_stand || chest_w < 0 || !thor || !Qj)
+				return null;
+			const at_rest = app12(inv12(wow_stand[chest_w]), app12(wow_stand[b], v));
+			const on_torso = fit.transform(chest_w, to_ja(at_rest));
+			return app12(inv12(Qj), app12(thor, on_torso));
+		};
 		for (const m of meshes) {
+			const pad = /^shoulder/i.test(m.name);
 			const src = m.mesh;
 			const n = src.positions.length / 3;
 			const out = {
 				positions: new Float32Array(n * 3), normals: new Float32Array(n * 3), uvs: src.uvs, uvs2: src.uvs2, indices: src.indices,
 				boneIndices: new Uint16Array(n * 4), boneWeights: new Float32Array(n * 4)
 			};
+			const vout = { ...out, positions: new Float32Array(n * 3), normals: new Float32Array(n * 3) };
+			const is_boot = /^(feet|boots)/i.test(m.name);
 
 			for (let v = 0; v < n; v++) {
-				const p = own.T(to_ja([src.positions[v * 3], src.positions[v * 3 + 1], src.positions[v * 3 + 2]]));
+				const q = to_ja([src.positions[v * 3], src.positions[v * 3 + 1], src.positions[v * 3 + 2]]);
+				const p = own.T(q);
 				const nr = to_ja([src.normals[v * 3], src.normals[v * 3 + 1], src.normals[v * 3 + 2]]);
 				out.positions.set(p, v * 3);
 				out.normals.set(nr, v * 3);
+
+				const vp = [0, 0, 0], vn = [0, 0, 0];
+				let vw = 0;
+				for (let k = 0; k < 4; k++) {
+					const w = src.boneWeights[v * 4 + k];
+					const b = src.boneIndices[v * 4 + k] - this.bone_offset;
+					if (!(w > 0) || b < 0 || b >= wow_bones.length)
+						continue;
+					const Rp = pad ? pad_turn_of(b) : null;
+					const tp = (Rp && pad_place(b, [src.positions[v * 3], src.positions[v * 3 + 1], src.positions[v * 3 + 2]])) || fit.transform(b, q);
+					const tn = Rp ? [0, 1, 2].map(r => Rp[r * 3] * nr[0] + Rp[r * 3 + 1] * nr[1] + Rp[r * 3 + 2] * nr[2]) : fit.rotate(b, nr);
+					for (let c = 0; c < 3; c++) {
+						vp[c] += w * tp[c];
+						vn[c] += w * tn[c];
+					}
+					vw += w;
+				}
+				if (vw > 0) {
+					const ln = Math.hypot(...vn) || 1;
+					vout.positions.set(vp.map(c => c / vw), v * 3);
+					vout.normals.set(vn.map(c => c / ln), v * 3);
+				} else {
+					vout.positions.set(fit.transform(0, q), v * 3);
+					vout.normals.set(nr, v * 3);
+				}
 
 				const per_bone = new Map();
 				for (let k = 0; k < 4; k++) {
@@ -1827,7 +2047,12 @@ class JAExporter {
 					if (!(w > 0) || b < 0 || b >= wow_bones.length)
 						continue;
 
-					const jb = fit.ja_bone(b);
+					let jb = fit.ja_bone(b);
+					// a boot's top (its shinguard at the knee) is on WoW's lower thigh-twist bone; the game twists its thigh
+					// bones up to 20 degrees against each other in the saber stances, which turned the shinguard with the
+					// thigh: a boot rides on the shin
+					if (is_boot && /^[lr]femur/.test(ja.bones[jb]?.name ?? ''))
+						jb = shin_of[ja.bones[jb].name[0]] ?? jb;
 					per_bone.set(jb, (per_bone.get(jb) ?? 0) + w);
 				}
 
@@ -1844,6 +2069,8 @@ class JAExporter {
 
 			const parts = JA.split_mesh(out);
 			parts.forEach((p, i) => surfaces.push({ ...p, name: (parts.length > 1 ? m.name.slice(0, 56) + '_' + i : m.name), shader: m.shader, helmet: m.helmet, helmetOff: m.helmetOff }));
+			const vparts = JA.split_mesh(vout);
+			vparts.forEach((p, i) => vsurfaces.push({ ...p, name: (vparts.length > 1 ? m.name.slice(0, 56) + '_' + i : m.name), shader: m.shader, helmet: m.helmet, helmetOff: m.helmetOff }));
 		}
 
 		const rigid_tag = (name, at, x_axis, y_axis, jb) => ({ ...JA.bolt_triangle(at, x_axis, y_axis), name, boneIndices: new Uint16Array([jb, 0, 0, 0, jb, 0, 0, 0, jb, 0, 0, 0]), boneWeights: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]) });
@@ -1878,7 +2105,6 @@ class JAExporter {
 		// saber) and "*holster_l" (the second) that NicJK hangs an unlit saber on. The attachment is the one of the
 		// item's sheathe type; like the grips, it is placed from the first frame of Stand and rides the game bone it
 		// is on, seen from the WoW bone that drives that bone.
-		const SHEATH_ATTACHMENTS = { 1: [26, 27], 2: [30, 31], 3: [32, 33], 4: [28, 28], 7: [30, 31] };
 		for (const [tag, hand_att] of [['*holster_r', 1], ['*holster_l', 2]]) {
 			const eq = this.equipment.find(e => e.attachmentId === hand_att);
 			if (!eq || !stand)
@@ -1901,10 +2127,88 @@ class JAExporter {
 			const p = rest(mul_axes(this.axes, att.position[0], att.position[2], -att.position[1]).map(v => v * this.scale), 1);
 			const [saber_x, saber_y] = grip_tag_axes(to_ja(rest(mul_axes(this.axes, 0, 1, 0), 0)), to_ja(rest(mul_axes(this.axes, 0, 0, 1), 0)));
 			surfaces.push(rigid_tag(tag, own.T(to_ja(p)), saber_x, saber_y, jb));
+			{ // (on the fitted version: the same frame through the fit)
+				const [vx, vy] = grip_tag_axes(fit.rotate(att.bone, to_ja(rest(mul_axes(this.axes, 0, 1, 0), 0))), fit.rotate(att.bone, to_ja(rest(mul_axes(this.axes, 0, 0, 1), 0))));
+				vsurfaces.push(rigid_tag(tag, fit.transform(att.bone, to_ja(p)), vx, vy, jb));
+			}
 			result.holsters = [...(result.holsters ?? []), { tag, sheathe, attachment: id, gameBone: ja.bones[jb]?.name }];
 		}
 
-		// the game's other tags (feet, head, caps...), moved with their bone to his joints
+		// Every WoW sheath point, as wowhead's viewer and the game wear a sheathed weapon: the weapon model's origin
+		// and axes at the attachment (bone frame moved to the attachment's place, no turn of its own). NicJK hangs
+		// a WoW weapon that is off on the tag of its sheathe type: "*wsheath_<attachment>" on this model, and on a
+		// stock humanoid on the game bone listed in result.stockSheaths (the same frame on the game's own skeleton,
+		// as a 3x4 matrix in that bone's bind frame; the weapon's .sab "wowUnGrip" undoes its built-in grip).
+		result.stockSheaths = {};
+		for (const id of WOW_SHEATH_POINTS) {
+			const att = this.skel.getAttachmentById?.(id) ?? this.m2.getAttachmentById?.(id);
+			if (!att || att.bone >= wow_bones.length || !stand)
+				continue;
+
+			const jb = fit.ja_bone(att.bone);
+			const W = stand[att.bone], H = stand[fit.source?.[jb] ?? att.bone] ?? W;
+			const apply = (m, v, w = 1) => [0, 1, 2].map(r => m[r * 4] * v[0] + m[r * 4 + 1] * v[1] + m[r * 4 + 2] * v[2] + w * m[r * 4 + 3]);
+			const unapply = (m, v, w = 1) => {
+				const d = [v[0] - w * m[3], v[1] - w * m[7], v[2] - w * m[11]];
+				return [0, 1, 2].map(c => m[c] * d[0] + m[4 + c] * d[1] + m[8 + c] * d[2]);
+			};
+			const rest = (v, w) => unapply(H, apply(W, v, w), w);
+			const p = to_ja(rest(mul_axes(this.axes, att.position[0], att.position[2], -att.position[1]).map(v => v * this.scale), 1));
+			const ax = to_ja(rest(mul_axes(this.axes, 0, 1, 0), 0)), ay = to_ja(rest(mul_axes(this.axes, 0, 0, 1), 0));
+
+			// on this model
+			const [saber_x, saber_y] = grip_tag_axes(ax, ay);
+			surfaces.push(rigid_tag('*wsheath_' + id, own.T(p), saber_x, saber_y, jb));
+
+			// on the game's own skeleton: the frame in the bone's bind frame (columns x, y, x cross y; then the place)
+			const sp = fit.transform(att.bone, p), sx = fit.rotate(att.bone, ax);
+			let sy = fit.rotate(att.bone, ay);
+			const d = sx[0] * sy[0] + sx[1] * sy[1] + sx[2] * sy[2];
+			sy = [sy[0] - d * sx[0], sy[1] - d * sx[1], sy[2] - d * sx[2]];
+			const ly = Math.hypot(...sy) || 1;
+			sy = sy.map(v => v / ly);
+			const sz = [sx[1] * sy[2] - sx[2] * sy[1], sx[2] * sy[0] - sx[0] * sy[2], sx[0] * sy[1] - sx[1] * sy[0]];
+			{ // (on the fitted version)
+				const [vx, vy] = grip_tag_axes(sx, sy);
+				vsurfaces.push(rigid_tag('*wsheath_' + id, sp, vx, vy, jb));
+			}
+			// (the skeleton's bind frames carry a scale, which the engine takes out of a bolt's matrix: each row of
+			// its turn is normalized, so the frame here is too)
+			const B = ja.bones[jb].base;
+			const a = [];
+			for (let r = 0; r < 3; r++) {
+				const l = Math.hypot(B[r * 4], B[r * 4 + 1], B[r * 4 + 2]) || 1;
+				a.push(B[r * 4] / l, B[r * 4 + 1] / l, B[r * 4 + 2] / l);
+			}
+			const det = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) + a[2] * (a[3] * a[7] - a[4] * a[6]);
+			const inv = [
+				(a[4] * a[8] - a[5] * a[7]) / det, (a[2] * a[7] - a[1] * a[8]) / det, (a[1] * a[5] - a[2] * a[4]) / det,
+				(a[5] * a[6] - a[3] * a[8]) / det, (a[0] * a[8] - a[2] * a[6]) / det, (a[2] * a[3] - a[0] * a[5]) / det,
+				(a[3] * a[7] - a[4] * a[6]) / det, (a[1] * a[6] - a[0] * a[7]) / det, (a[0] * a[4] - a[1] * a[3]) / det
+			];
+			const local = (v, w) => {
+				const q = [v[0] - w * B[3], v[1] - w * B[7], v[2] - w * B[11]];
+				return [0, 1, 2].map(r => inv[r * 3] * q[0] + inv[r * 3 + 1] * q[1] + inv[r * 3 + 2] * q[2]);
+			};
+			const cx = local(sx, 0), cy = local(sy, 0), cz = local(sz, 0), cp = local(sp, 1);
+			const r4 = (v) => Math.round(v * 1e4) / 1e4;
+			result.stockSheaths[id] = {
+				bone: ja.bones[jb].name,
+				matrix: [cx[0], cy[0], cz[0], cp[0], cx[1], cy[1], cz[1], cp[1], cx[2], cy[2], cz[2], cp[2]].map(r4)
+			};
+		}
+
+		// the game's other tags (feet, head, caps...), moved with their bone to his joints; the fitted version has the
+		// game model's own tags as they are (on the game's joints: weapons in his hands exactly as on any stock model)
+		for (const t of tags) {
+			vsurfaces.push({
+				name: t.name, flags: JA.G2SURFACEFLAG_ISBOLT, shader: '[nomaterial]',
+				positions: new Float32Array(t.positions), normals: new Float32Array(t.normals), uvs: new Float32Array(6),
+				indices: new Uint32Array([0, 1, 2]),
+				boneIndices: new Uint16Array([t.bones[0], 0, 0, 0, t.bones[1], 0, 0, 0, t.bones[2], 0, 0, 0]),
+				boneWeights: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])
+			});
+		}
 		for (const t of tags) {
 			if (hand_tags.has(t.name)) {
 				surfaces.push(hand_tags.get(t.name));
@@ -1974,6 +2278,13 @@ class JAExporter {
 			const tag = '*att_' + eq.attachmentId;
 			if (!surfaces.some(s => s.name === tag))
 				surfaces.push(rigid_tag(tag, own.T(to_ja(off)), to_ja([1, 0, 0]), to_ja([0, 1, 0]), fit.ja_bone(attachment.bone)));
+			if (!vsurfaces.some(s => s.name === tag)) {
+				// (a shoulder piece's effects turn with it: see the pauldrons above)
+				const Rp = /shoulder/i.test(eq.name) ? pad_turn_of(attachment.bone) : null;
+				const turn = (v) => Rp ? [0, 1, 2].map(r => Rp[r * 3] * v[0] + Rp[r * 3 + 1] * v[1] + Rp[r * 3 + 2] * v[2]) : fit.rotate(attachment.bone, v);
+				const at = (Rp && pad_place(attachment.bone, off)) || fit.transform(attachment.bone, to_ja(off));
+				vsurfaces.push(rigid_tag(tag, at, turn(to_ja([1, 0, 0])), turn(to_ja([0, 1, 0])), fit.ja_bone(attachment.bone)));
+			}
 
 			result.equipmentEffects.push({ piece: eq.name, bolt: tag, gameBone: ja.bones[fit.ja_bone(attachment.bone)]?.name, emitters: eq_fx.native.particles.length });
 		}
@@ -2018,14 +2329,17 @@ class JAExporter {
 		const bones_out = ja.bones.map((b, j) => ({ name: b.name, flags: b.flags, parent: b.parent, basePose: own.base(j) }));
 		const write_version = async (name, skel_dir, frames, num_frames, cfg_text, events, own_surfaces = surfaces) => {
 			const surfaces = own_surfaces;
-			const gla_name = skel_dir + '/_humanoid';
-			const gla = JA.write_gla({ name: gla_name, scale: ja.scale, bones: bones_out, frames, numFrames: num_frames });
-			if (gla.clipped > 0)
-				this.issue(name + ': ' + gla.clipped + ' bone translations were outside the skeleton format\'s range and were clipped');
-			await this.write_file(gla_name + '.gla', gla.data);
-			await this.write_file(skel_dir + '/animation.cfg', cfg_text);
-			if (events)
-				await this.write_file(skel_dir + '/animevents.cfg', events);
+			// (no skeleton folder: the game's own humanoid)
+			const gla_name = skel_dir ? skel_dir + '/_humanoid' : 'models/players/_humanoid/_humanoid';
+			if (skel_dir) {
+				const gla = JA.write_gla({ name: gla_name, scale: ja.scale, bones: bones_out, frames, numFrames: num_frames });
+				if (gla.clipped > 0)
+					this.issue(name + ': ' + gla.clipped + ' bone translations were outside the skeleton format\'s range and were clipped');
+				await this.write_file(gla_name + '.gla', gla.data);
+				await this.write_file(skel_dir + '/animation.cfg', cfg_text);
+				if (events)
+					await this.write_file(skel_dir + '/animevents.cfg', events);
+			}
 
 			const model_dir = 'models/players/wow_' + name;
 			const model_path = model_dir + '/model.glm';
@@ -2052,59 +2366,9 @@ class JAExporter {
 			return { model: model_path, skeleton: gla_name + '.gla', frames: num_frames, npc: 'wow_' + name };
 		};
 
-		// 1. the game's animations on his proportions
-		const stock = Rig.read_gla_frames(gla_buf);
-		const n_ja = ja.bones.length;
-		const order = [];
-		{
-			const kids = ja.bones.map(() => []);
-			ja.bones.forEach((b, i) => { if (b.parent >= 0) kids[b.parent].push(i); });
-			const visit = (i) => { order.push(i); kids[i].forEach(visit); };
-			ja.bones.forEach((b, i) => { if (b.parent < 0) visit(i); });
-		}
-
-		const ja_frames = new Float32Array(stock.numFrames * n_ja * 12);
-		const world = new Array(n_ja);
-		for (let f = 0; f < stock.numFrames; f++) {
-			const rel = stock.frame(f);
-			// bind -> posed, below the root (the root's frame only lowers the model)
-			for (const j of order) {
-				const p = ja.bones[j].parent;
-				const r = rel.subarray(j * 12, j * 12 + 12);
-				if (p < 0) {
-					world[j] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
-					continue;
-				}
-
-				const a = world[p], m = new Array(12);
-				for (let row = 0; row < 3; row++) {
-					for (let c = 0; c < 3; c++)
-						m[row * 4 + c] = a[row * 4] * r[c] + a[row * 4 + 1] * r[4 + c] + a[row * 4 + 2] * r[8 + c];
-					m[row * 4 + 3] = a[row * 4] * r[3] + a[row * 4 + 1] * r[7] + a[row * 4 + 2] * r[11] + a[row * 4 + 3];
-				}
-				world[j] = m;
-			}
-
-			const root = order[0];
-			const root_frame = Array.from(rel.subarray(root * 12, root * 12 + 12));
-			const fr = own.retarget_ja((j) => {
-				const w = world[j], J = own.ja_joints[j];
-				return {
-					Q: [w[0], w[1], w[2], w[4], w[5], w[6], w[8], w[9], w[10]],
-					P: [w[0] * J[0] + w[1] * J[1] + w[2] * J[2] + w[3], w[4] * J[0] + w[5] * J[1] + w[6] * J[2] + w[7], w[8] * J[0] + w[9] * J[1] + w[10] * J[2] + w[11]]
-				};
-			}, root_frame);
-			ja_frames.set(fr, f * n_ja * 12);
-		}
-
-		const events_buf = await Rig.read_game_file(base, 'models/players/_humanoid/animevents.cfg');
-		const short = this.name.slice(0, 18);
-		// On the game's animations the weapons are held exactly as WoW holds them: the same grip on the hand as the
-		// WoW-motion version (the game moves the hands its own way; a grip re-aimed for one stance put the weapon where
-		// WoW's hand is in that stance, away from the game's hand in every other pose)
-		const ja_surfaces = surfaces;
-
-		const ja_version = await write_version(this.name, 'models/players/_humanoid_wowja_' + short, ja_frames, stock.numFrames, cfg_buf.toString('latin1'), events_buf ? events_buf.toString('latin1') : null, ja_surfaces);
+		// 1. the vanilla version: fitted onto the game's own skeleton, playing the game's own _humanoid.gla (no skeleton
+		// file of its own - every vanilla and custom player model is made this way)
+		const ja_version = await write_version(this.name, null, null, 0, null, null, vsurfaces);
 
 		// 2. his WoW animations
 		result.wowMotion = await this.export_humanoid_motion(ja, own, cfg_buf, write_version);
@@ -2112,7 +2376,7 @@ class JAExporter {
 		result.model = ja_version.model;
 		result.skeleton = ja_version.skeleton;
 		result.bones = ja.bones.length;
-		result.surfaces = surfaces.length;
+		result.surfaces = vsurfaces.length;
 		result.tags = tags.length;
 		result.npc = ja_version.npc;
 		result.fitScale = fit.scale;
@@ -2704,6 +2968,11 @@ class JAExporter {
 				'\tholsterPlace\t' + (SHEATHE_BACK.has(worn.sheathe) ? 'HOLSTER_BACK' : 'HOLSTER_HIPS'),
 				'\twowHands\t' + worn.hands,
 				'\twowSheathe\t' + worn.sheathe,
+				// what turns the hilt's root back to the WoW model's own axes and origin (3x4, rows), for a hilt hung
+				// at a WoW sheath frame by a root override: the grip and staff shift are in the mesh of a rigid weapon,
+				// in the replaced root bone of a skeletal one
+				'\twowUnGrip\t"' + (this.weapon_skeletal ? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]
+					: [0, 1, 2].flatMap(r => [WEAPON_GRIP[0][r], WEAPON_GRIP[1][r], WEAPON_GRIP[2][r], r === 2 ? -(s.shift ?? 0) : 0])).map(v => +v.toFixed(5)).join(' ') + '"',
 				...(s.staff ? ['\tsaberStyle\tstaff', '\tsingleBladeStyle\tmedium', '\ttwoHanded\t1'] : ['\tsaberStyle\tmedium'])
 			];
 

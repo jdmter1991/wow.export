@@ -139,6 +139,49 @@ const read_gla_skeleton = (buf) => {
 	return { name: buf.toString('latin1', 8, 72).split('\0')[0], scale: buf.readFloatLE(72), bones };
 };
 
+/** The lowest point (z) of a .glm's first detail level, tags left out: where the model's soles are at rest. */
+const read_glm_min_z = (buf) => {
+	const ofs_lods = buf.readInt32LE(148), num_surfaces = buf.readInt32LE(152);
+	let min = Infinity;
+	for (let i = 0; i < num_surfaces; i++) {
+		const h = 164 + buf.readInt32LE(164 + i * 4);
+		if (buf.readUInt32LE(h + 64) & 1)
+			continue;
+		const s = ofs_lods + 4 + buf.readInt32LE(ofs_lods + 4 + i * 4);
+		const num_verts = buf.readInt32LE(s + 12), ofs_verts = buf.readInt32LE(s + 16);
+		for (let v = 0; v < num_verts; v++)
+			min = Math.min(min, buf.readFloatLE(s + ofs_verts + v * 32 + 20));
+	}
+	return min;
+};
+
+/**
+ * The vertices of a .glm's first detail level that ride on one bone only, tags left out: [{ p: [3], bone }] (the
+ * bone as the skeleton numbers it).
+ */
+const read_glm_rigid_verts = (buf) => {
+	const ofs_lods = buf.readInt32LE(148), num_surfaces = buf.readInt32LE(152);
+	const out = [];
+	for (let i = 0; i < num_surfaces; i++) {
+		const h = 164 + buf.readInt32LE(164 + i * 4);
+		if (buf.readUInt32LE(h + 64) & 1)
+			continue;
+		const s = ofs_lods + 4 + buf.readInt32LE(ofs_lods + 4 + i * 4);
+		const num_verts = buf.readInt32LE(s + 12), ofs_verts = buf.readInt32LE(s + 16), ofs_refs = buf.readInt32LE(s + 32);
+		for (let v = 0; v < num_verts; v++) {
+			const o = s + ofs_verts + v * 32;
+			const packed = buf.readUInt32LE(o + 24);
+			const n = ((packed >>> 30) & 3) + 1;
+			const bones = new Set();
+			for (let k = 0; k < n; k++)
+				bones.add(buf.readInt32LE(s + ofs_refs + ((packed >>> (5 * k)) & 31) * 4));
+			if (bones.size === 1)
+				out.push({ p: [buf.readFloatLE(o + 12), buf.readFloatLE(o + 16), buf.readFloatLE(o + 20)], bone: [...bones][0] });
+		}
+	}
+	return out;
+};
+
 /** The tag (bolt) surfaces of a .glm, first detail level: [{ name, positions, normals, bones: [bone per vertex] }]. */
 const read_glm_tags = (buf) => {
 	if (buf.toString('latin1', 0, 4) !== '2LGM')
@@ -218,7 +261,9 @@ for (const [W, J, j] of [['R', 'r', 'r'], ['L', 'l', 'l']]) {
 		['MiddleFinger' + W]: j + '_d2_j1', ['MiddleFingerTip' + W]: j + '_d2_j2', ['RingFinger' + W]: j + '_d4_j1', ['RingFingerTip' + W]: j + '_d4_j2',
 		['PinkyFinger' + W]: j + '_d4_j1', ['PinkyFingerTip' + W]: j + '_d4_j2',
 		['EXP_' + W + '1_Leg1Twist1']: J + 'femurYZ', ['EXP_' + W + '1_Leg1Twist3']: J + 'femurX', ['EXP_' + W + '1_Leg2Twist1']: J + 'tibia',
-		['@ankle' + W]: J + 'talus', ['Foot' + W]: J + 'talus', ['@toe' + W]: J + 'talus', ['EXP_' + W + '1_Eye1']: (J === 'r' ? 'reye' : 'leye')
+		// (the foot's parent sits at the ankle but turns with the shin in every WoW motion - part of the boot's shaft
+		// is on it; only the foot below it bends, so it goes with the shin)
+		['@ankle' + W]: J + 'tibia', ['Foot' + W]: J + 'talus', ['@toe' + W]: J + 'talus', ['EXP_' + W + '1_Eye1']: (J === 'r' ? 'reye' : 'leye')
 	});
 }
 
@@ -247,15 +292,29 @@ const rotation_between = (a, b) => {
 };
 
 const mat_vec = (m, v) => [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]];
+const transpose3 = (m) => [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]];
+const mul3 = (a, b) => [0, 1, 2].flatMap(r => [0, 1, 2].map(c => a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]));
+// a turn of angle t about unit axis k
+const axis_angle = (k, t) => {
+	const c = Math.cos(t), s = Math.sin(t), u = 1 - c;
+	return [
+		c + u * k[0] * k[0], u * k[0] * k[1] - s * k[2], u * k[0] * k[2] + s * k[1],
+		u * k[1] * k[0] + s * k[2], c + u * k[1] * k[1], u * k[1] * k[2] - s * k[0],
+		u * k[2] * k[0] - s * k[1], u * k[2] * k[1] + s * k[0], c + u * k[2] * k[2]
+	];
+};
 
 /**
  * Work out the fit.
  * @param {object[]} wow_bones the character's bones: { name (BoneMapper name without "bone_"), parent, joint: [3] in the
  *   game's bind-pose axes (x left, y back, z up) and units, already turned to face -y }
  * @param {object} ja { bones: [{ name, base }] } from read_gla_skeleton
+ * @param {object} [opts] { soles: { game, wow } } the lowest points of the game model's and his mesh at rest;
+ *   { feet: { L|R: { game, wow } } } each foot's direction at rest (ankle to toe tip) on the game model and on him;
+ *   { stand: { [game bone name]: 3x3 } } the game bones' turns (bind -> posed) in its stand, for the legs
  * @returns {{ transform(bone, v): number[], rotate(bone, n): number[], ja_bone(bone): number, issues: string[] }}
  */
-const build_fit = (wow_bones, ja) => {
+const build_fit = (wow_bones, ja, opts = {}) => {
 	const issues = [];
 	const by_name = new Map();
 	wow_bones.forEach((b, i) => {
@@ -314,10 +373,17 @@ const build_fit = (wow_bones, ja) => {
 	const TORSO = new Set(['Root', 'SpineLow', 'EXP_C1_Spine2', 'Chest', 'EXP_C1_Neck1', 'Head']);
 
 	// the feet keep their own ankle height (the game's ankle sits higher; moving WoW's ankle up to it would lift
-	// the soles off the floor): the end of the shin and the foot go under the game's ankle at WoW's height
+	// the soles off the floor): the end of the shin and the foot go under the game's ankle at WoW's height. With
+	// opts.soles ({ game, wow }: the lowest point of the game model's mesh and of his, at rest) his soles stand where
+	// the game model's do at rest (the game's bind pose stands a little taller than its animations: its soles are
+	// over the floor there, on it in the animations)
 	const ankle_target = (W) => {
 		const a = by_name.get('@ankle' + W), t = ja_joint((W === 'R' ? 'r' : 'l') + 'talus');
-		return a !== undefined && t ? [t[0], t[1], wow_bones[a].joint[2] * g] : t;
+		if (a === undefined || !t)
+			return t;
+		// (opts.lift: raised so his soles stand on the floor in the game's stand, measured by the exporter)
+		const z = (opts.soles ? opts.soles.game + (wow_bones[a].joint[2] - opts.soles.wow) * g : wow_bones[a].joint[2] * g) + (opts.lift ?? 0);
+		return [t[0], t[1], z];
 	};
 
 	// one transform per body piece
@@ -347,7 +413,13 @@ const build_fit = (wow_bones, ja) => {
 			E2 = ankle_target(W);
 
 		if (e === undefined || !E2) {
-			fits.set(b, { J, J2, R: IDENTITY, along: g, axis: [0, 0, 1], la: 0 });
+			// The foot turned so the game's stand (opts.stand: each game bone's turn in the first frame of BOTH_STAND1)
+			// brings it back to his WoW rest foot: the idle shows his feet as WoW has them. (Without the stand: onto the
+			// game model's foot at rest, opts.feet[W] - ankle-to-toe directions on it and on him.)
+			const st = s.wow.startsWith('@ankle') ? opts.stand?.[s.ja] : null;
+			const fd = s.wow.startsWith('@ankle') ? opts.feet?.[W] : null;
+			const R = st ? transpose3(st) : fd ? rotation_between(norm(fd.wow), norm(fd.game)) : IDENTITY;
+			fits.set(b, { J, J2, R, along: g, axis: [0, 0, 1], la: 0 });
 			continue;
 		}
 
@@ -358,7 +430,17 @@ const build_fit = (wow_bones, ja) => {
 			continue;
 		}
 
-		fits.set(b, { J, J2, R: rotation_between(norm(a), norm(t)), along: lt / la, axis: norm(a), la });
+		let R = rotation_between(norm(a), norm(t));
+		// a thigh or shin keeps pointing along the game's bone, twisted about it so the game's stand turns it to face
+		// where his WoW rest piece faces (the idle shows his legs as WoW has them, not twisted as the game's bind pose)
+		const st = /^[lr](femurYZ|tibia)$/.test(s.ja) ? opts.stand?.[s.ja] : null;
+		if (st) {
+			const k = norm(t), f = [0, -1, 0];
+			const flat = (v) => norm(sub(v, scl(k, dot(v, k))));
+			const c = flat(mat_vec(R, f)), want = flat(mat_vec(transpose3(st), f));
+			R = mul3(axis_angle(k, Math.atan2(dot(cross(c, want), k), dot(c, want))), R);
+		}
+		fits.set(b, { J, J2, R, along: lt / la, axis: norm(a), la });
 	}
 
 	// every bone: the fit of itself or its nearest ancestor that has one; its game bone likewise
@@ -543,7 +625,11 @@ const build_fit = (wow_bones, ja) => {
 		const b = source[j], parent = ja.bones[j].parent;
 		if (b >= 0) {
 			B[j] = T(wow_bones[b].joint);
-			Rj[j] = (fits.get(owner[b]) ?? torso).R;
+			// The legs keep their own rest shape: the game's thigh, shin and foot each turned his piece onto the game's
+			// rest direction by a different amount (the game's legs splay out, his hang straight), which bent his knee
+			// and ankle away from their WoW shape in every animation - the shins and feet looked broken. Unturned, his
+			// legs take the game's motion as it is, knee and ankle as WoW has them.
+			Rj[j] = /^[lr](femur|tibia|talus)/.test(ja.bones[j].name) ? IDENTITY : (fits.get(owner[b]) ?? torso).R;
 		} else {
 			B[j] = parent >= 0 ? [0, 1, 2].map(k => B[parent][k] + ja_joints[j][k] - ja_joints[parent][k]) : ja_joints[j].slice();
 			Rj[j] = parent >= 0 ? Rj[parent] : IDENTITY;
@@ -594,6 +680,27 @@ const build_fit = (wow_bones, ja) => {
 			const wj = mat_vec(W[j], B[j]);
 			M[j] = pack(W[j], [P[j][0] - wj[0], P[j][1] - wj[1], P[j][2] - wj[2]]);
 		}
+
+		// His feet on the floor: his legs are not the game's legs scaled with his hip height, so a bent stance put his
+		// soles under the floor (or over it). His lower sole is put as high over the floor as the game character's
+		// lower sole is (at his size; on the floor it stays on it): each sole is its ankle less the ankle's height over
+		// the lowest point of that body's mesh at rest (own.soles: the game model's and his). The whole body below the
+		// root moves by the difference.
+		const ankles = ['ltalus', 'rtalus'].map(n => ja.bones.findIndex(b => b.name === n)).filter(i => i >= 0);
+		if (ankles.length === 2 && own.soles) {
+			const game_sole = (k) => stock(k).P[2] - (ja_joints[k][2] - own.soles.game);
+			const k_low = game_sole(ankles[0]) <= game_sole(ankles[1]) ? ankles[0] : ankles[1];
+			const his_sole = Math.min(...ankles.map(k => P[k][2] - (B[k][2] - own.soles.own)));
+			const pelvis_j = ja.bones.findIndex(b => b.name === 'pelvis');
+			const size = pelvis_j >= 0 ? B[pelvis_j][2] / Math.max(1e-3, ja_joints[pelvis_j][2]) : 1;
+			const dz = Math.max(0, game_sole(k_low)) * size + Math.min(0, game_sole(k_low)) - his_sole;
+			if (Math.abs(dz) > 1e-4) {
+				for (let j = 0; j < n_ja; j++) {
+					if (ja.bones[j].parent >= 0)
+						M[j][11] += dz;
+				}
+			}
+		}
 		const frames = to_frames(M, root_frame);
 		frames.world = M; // (bind -> posed per bone, below the root)
 		return frames;
@@ -620,9 +727,18 @@ const build_fit = (wow_bones, ja) => {
 		return to_frames(M, root_frame);
 	};
 
-	const own = { T, B, base: (j) => { const b = ja.bones[j].base; return [b[0], b[1], b[2], B[j][0], b[4], b[5], b[6], B[j][1], b[8], b[9], b[10], B[j][2]]; }, retarget_ja, retarget_wow, ja_joints };
+	// a game bone's turn from his rest piece onto the game's (set_rest_turn: e.g. the feet, anchored to the game's stand)
+	const set_rest_turn = (j, R) => { Rj[j] = R; };
+	const own = { T, B, set_rest_turn, base: (j) => { const b = ja.bones[j].base; return [b[0], b[1], b[2], B[j][0], b[4], b[5], b[6], B[j][1], b[8], b[9], b[10], B[j][2]]; }, retarget_ja, retarget_wow, ja_joints };
 	// (source[j]: the WoW bone whose turns drive game bone j on his WoW motions)
-	return { transform, rotate, ja_bone, retarget, own, issues, scale: g, source, loinTails: loin_tails.map(l => ({ tail: l.tail, wow: wow_bones[l.second].name })) };
+	// the fitted place of a point of a rigid piece on WoW bone "bone", turned by R about the piece's joint instead of
+	// the piece's own turn (the exporter's turn for rigid armour pieces)
+	const place_turned = (bone, v, R) => {
+		const f = fits.get(owner[bone]) ?? torso;
+		const d = mat_vec(R, scl(sub(v, f.J), g));
+		return [d[0] + f.J2[0], d[1] + f.J2[1], d[2] + f.J2[2]];
+	};
+	return { transform, rotate, place_turned, ja_bone, retarget, own, issues, scale: g, source, loinTails: loin_tails.map(l => ({ tail: l.tail, wow: wow_bones[l.second].name })) };
 };
 
 /** The frames of a .gla: frame(f) -> Float32Array(numBones * 12), each bone relative to its parent. */
@@ -747,4 +863,4 @@ const choose_motions = (cfg_text, have) => {
 	return out;
 };
 
-module.exports = { read_game_file, read_gla_skeleton, read_gla_frames, read_glm_tags, build_fit, rotation_between, choose_motions, MOTION_LOOPED };
+module.exports = { read_game_file, read_gla_skeleton, read_gla_frames, read_glm_tags, read_glm_min_z, read_glm_rigid_verts, build_fit, rotation_between, choose_motions, MOTION_LOOPED };
