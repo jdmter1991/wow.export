@@ -2111,7 +2111,9 @@ class JAExporter {
 			}
 		}
 
-		const lines = ['// ' + this.name + ' - made by wow.export: the game\'s animations played by the character\'s WoW animations', '// name\t\tfirst frame\tframes\tloop frames\tfps', ''];
+		// (NicJK: "nicjk-torso: legs" shows walking and running on the whole body, arms swinging with the weapons drawn, as
+		// WoW plays them - the game itself holds the torso in its saber stance while the legs run)
+		const lines = ['// ' + this.name + ' - made by wow.export: the game\'s animations played by the character\'s WoW animations', '// nicjk-torso: legs', '// name\t\tfirst frame\tframes\tloop frames\tfps', ''];
 		const used = {};
 		for (const e of entries) {
 			const seq = seqs.get(e.wow);
