@@ -590,7 +590,8 @@ const build_fit = (wow_bones, ja) => {
 	};
 
 	const own = { T, B, base: (j) => { const b = ja.bones[j].base; return [b[0], b[1], b[2], B[j][0], b[4], b[5], b[6], B[j][1], b[8], b[9], b[10], B[j][2]]; }, retarget_ja, retarget_wow, ja_joints };
-	return { transform, rotate, ja_bone, retarget, own, issues, scale: g };
+	// (source[j]: the WoW bone whose turns drive game bone j on his WoW motions)
+	return { transform, rotate, ja_bone, retarget, own, issues, scale: g, source };
 };
 
 /** The frames of a .gla: frame(f) -> Float32Array(numBones * 12), each bone relative to its parent. */

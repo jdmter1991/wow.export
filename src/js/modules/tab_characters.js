@@ -1411,7 +1411,8 @@ async function apply_import_data(core, data, source) {
 
 		customizations = [];
 		for (const choice_id of data.customizations) {
-			const choice_row = db2.ChrCustomizationChoice.getRow(choice_id);
+			// (getRow is async: without the await every choice was dropped and the character kept its defaults)
+			const choice_row = await db2.ChrCustomizationChoice.getRow(choice_id);
 			if (!choice_row)
 				continue;
 
@@ -2065,6 +2066,7 @@ const export_char_model = async (core) => {
 						renderer: geom.renderer,
 						textures: display?.textures || [],
 						attachmentId: geom.attachment_id,
+						itemId: geom.item_id,
 						collection: geom.is_collection_style,
 						boneIndices: geom.boneIndices
 					});

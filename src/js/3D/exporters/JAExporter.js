@@ -28,6 +28,7 @@ const GeosetMapper = require('../GeosetMapper');
 const JA = require('../writers/JAModelWriter');
 const { convert_effects, m2fx_text } = require('./JAEffectsExport');
 const Rig = require('./JAHumanoidRig');
+const db2 = require('../../casc/db2');
 
 const FRAME_MS = 50; // Jedi Academy animations run at 20 frames per second
 const MAX_BONES_STOCK = 72;
@@ -1757,6 +1758,36 @@ class JAExporter {
 			const p = rest(mul_axes(this.axes, att.position[0], att.position[2], -att.position[1]).map(v => v * this.scale), 1);
 			const saber_x = to_ja(rest(mul_axes(this.axes, 0, 1, 0), 0)), saber_y = to_ja(rest(mul_axes(this.axes, 0, 0, 1), 0));
 			hand_tags.set(tag, rigid_tag(tag, own.T(to_ja(p)), saber_x, saber_y, fit.ja_bone(hand)));
+		}
+
+		// Where WoW wears the weapons sheathed (on the back for two-handers): the saber tags "*holster_r" (the first
+		// saber) and "*holster_l" (the second) that NicJK hangs an unlit saber on. The attachment is the one of the
+		// item's sheathe type; like the grips, it is placed from the first frame of Stand and rides the game bone it
+		// is on, seen from the WoW bone that drives that bone.
+		const SHEATH_ATTACHMENTS = { 1: [26, 27], 2: [30, 31], 3: [32, 33], 4: [28, 28], 7: [30, 31] };
+		for (const [tag, hand_att] of [['*holster_r', 1], ['*holster_l', 2]]) {
+			const eq = this.equipment.find(e => e.attachmentId === hand_att);
+			if (!eq || !stand)
+				continue;
+
+			const sheathe = eq.itemId ? (await db2.Item.getRow(eq.itemId))?.SheatheType ?? 0 : 0;
+			const id = (SHEATH_ATTACHMENTS[sheathe] ?? SHEATH_ATTACHMENTS[1])[hand_att - 1];
+			const att = this.skel.getAttachmentById?.(id) ?? this.m2.getAttachmentById?.(id);
+			if (!att || att.bone >= wow_bones.length)
+				continue;
+
+			const jb = fit.ja_bone(att.bone);
+			const W = stand[att.bone], H = stand[fit.source?.[jb] ?? att.bone] ?? W;
+			const apply = (m, v, w = 1) => [0, 1, 2].map(r => m[r * 4] * v[0] + m[r * 4 + 1] * v[1] + m[r * 4 + 2] * v[2] + w * m[r * 4 + 3]);
+			const unapply = (m, v, w = 1) => {
+				const d = [v[0] - w * m[3], v[1] - w * m[7], v[2] - w * m[11]];
+				return [0, 1, 2].map(c => m[c] * d[0] + m[4 + c] * d[1] + m[8 + c] * d[2]);
+			};
+			const rest = (v, w) => unapply(H, apply(W, v, w), w);
+			const p = rest(mul_axes(this.axes, att.position[0], att.position[2], -att.position[1]).map(v => v * this.scale), 1);
+			const saber_x = to_ja(rest(mul_axes(this.axes, 0, 1, 0), 0)), saber_y = to_ja(rest(mul_axes(this.axes, 0, 0, 1), 0));
+			surfaces.push(rigid_tag(tag, own.T(to_ja(p)), saber_x, saber_y, jb));
+			result.holsters = [...(result.holsters ?? []), { tag, sheathe, attachment: id, gameBone: ja.bones[jb]?.name }];
 		}
 
 		// the game's other tags (feet, head, caps...), moved with their bone to his joints
