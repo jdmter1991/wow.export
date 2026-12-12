@@ -662,7 +662,7 @@ module.exports = {
 				return core.setToast('error', 'A Jedi Academy map needs baked terrain textures: pick a texture size (not Alpha Maps / None) as the terrain texture quality.', null, -1);
 
 			const keep = {};
-			for (const [k, v] of Object.entries({ mapsIncludeWMO: true, mapsIncludeWMOSets: true, mapsIncludeM2: true, mapsIncludeHoles: true, mapsIncludeGameObjects: false, enableSharedChildren: false }))
+			for (const [k, v] of Object.entries({ mapsIncludeWMO: true, mapsIncludeWMOSets: true, mapsIncludeM2: true, mapsIncludeHoles: true, mapsIncludeGameObjects: false, enableSharedChildren: false, mapsIncludeLiquid: true, modelsExportCollision: true }))
 				[keep[k], config[k]] = [config[k], v];
 			try {
 				await this.export_selected_map();
@@ -679,6 +679,7 @@ module.exports = {
 					tools: config.jaMapTools || null,
 					python: config.jaMapPython || 'py',
 					title: title || selected_map_name || selected_map_dir,
+					map_id: selected_map_id,
 					log: (text) => log.write(text)
 				});
 
