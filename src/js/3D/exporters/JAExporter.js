@@ -2504,6 +2504,13 @@ class JAExporter {
 			lines.push(e.name.padEnd(28) + '\t' + seq.start + '\t' + seq.count + '\t' + (e.loop === -1 && !held ? -1 : 0) + '\t' + (Math.sign(e.fps) * fps).toFixed(2));
 			used[e.wow] = (used[e.wow] ?? 0) + 1;
 		}
+		// NicJK's own stances (Tavion's and Desann's): the stock skeleton has none, NicJK's humanoid plays them as the
+		// fast stance and as BOTH_STAND2 - the same here, so they show this character's ready loop, not the plain idle
+		for (const [own, as] of [['BOTH_SABERTAVION_STANCE', 'BOTH_SABERFAST_STANCE'], ['BOTH_SABERDESANN_STANCE', 'BOTH_STAND2']]) {
+			const line = lines.find(l => l.startsWith(as + ' ') || l.startsWith(as + '\t'));
+			if (line && !lines.some(l => l.startsWith(own + ' ') || l.startsWith(own + '\t')))
+				lines.push(own.padEnd(28) + line.slice(Math.max(28, as.length)));
+		}
 
 		const out = await write_version(this.name.slice(0, 18) + '_wow', 'models/players/_humanoid_wow_' + this.name.slice(0, 18), frames, total, lines.join('\n') + '\n', null);
 		out.wowAnimations = Object.fromEntries(Object.entries(used).map(([k, v]) => [k, v + ' game animations']));
