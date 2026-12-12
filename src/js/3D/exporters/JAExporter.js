@@ -2475,7 +2475,7 @@ class JAExporter {
 			}
 		}
 
-		// (NicJK: "nicjk-timing: own" - the saber swings below play at WoW's own speed, and gameplay waits for them too)
+		// (NicJK: "nicjk-timing: own" - the animations below play at WoW's own speed, and gameplay waits for the moves too)
 		// (NicJK: "nicjk-torso: legs" shows walking and running on the whole body, arms swinging with the weapons drawn, as
 		// WoW plays them - the game itself holds the torso in its saber stance while the legs run)
 		const lines = ['// ' + this.name + ' - made by wow.export: the game\'s animations played by the character\'s WoW animations', '// nicjk-torso: legs', '// nicjk-timing: own', '// name\t\tfirst frame\tframes\tloop frames\tfps', ''];
@@ -2497,10 +2497,9 @@ class JAExporter {
 			}
 			// (a death plays at WoW's own pace - NicJK shows deaths on a model's own skeleton at their own speed)
 			const held = e.frames <= 2 && Rig.MOTION_LOOPED.has(e.wow);
-			// a saber swing (BOTH_A1..A7 of every stance) plays at WoW's own speed, as wow.export and WoW show the attack;
-			// starts, returns and transitions keep the game's length
-			const swing = /^BOTH_A[1-7]_/.test(e.name);
-			const own_pace = (e.wow === 0 && e.loop !== -1) || held || e.wow === 1 || swing;
+			// every WoW animation plays at WoW's own speed, as wow.export shows it (the user's call, 2026-12-12); with
+			// "nicjk-timing: own" gameplay waits for the one-shot moves too. (Before, moves were fitted to the game's length.)
+			const own_pace = true;
 			const fps = own_pace ? 1000 / FRAME_MS : seq.count * 1000 / Math.max(1, game_ms);
 			lines.push(e.name.padEnd(28) + '\t' + seq.start + '\t' + seq.count + '\t' + (e.loop === -1 && !held ? -1 : 0) + '\t' + (Math.sign(e.fps) * fps).toFixed(2));
 			used[e.wow] = (used[e.wow] ?? 0) + 1;
